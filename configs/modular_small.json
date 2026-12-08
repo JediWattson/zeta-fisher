@@ -1,0 +1,53 @@
+{
+  "task": "modular_addition",
+  "modulus": 6,
+  "hidden_sizes": [
+    8
+  ],
+  "num_primes": 7,
+  "epochs": 160,
+  "eval_every": 20,
+  "seeds": [
+    0,
+    1,
+    2
+  ],
+  "methods": [
+    "sgd",
+    "adam",
+    "adamw",
+    "ngd",
+    "zgng_joint",
+    "zgng_centered",
+    "zgng_normalized",
+    "zgng_corrected",
+    "zgng_shared_shuffled",
+    "zgng_shared_uniform",
+    "zgng_shared",
+    "prime_shared_only",
+    "learned_gate",
+    "uniform_gate",
+    "random_gate",
+    "shuffled_prime",
+    "sparse"
+  ],
+  "weight_lr": 0.05,
+  "meta_lr": 0.02,
+  "adam_lr": 0.02,
+  "lambda_gate": 0.1,
+  "eps": 0.002,
+  "fisher_method": "empirical_diagonal",
+  "max_fisher_samples": 24,
+  "budget_weight": 0.05,
+  "sparsity_weight": 0.005,
+  "similarity_weight": 0.02,
+  "usage_balance_weight": 0.002,
+  "s_constraint_weight": 0.2,
+  "device": "cpu",
+  "checkpoint": true,
+  "permutation_tests": false,
+  "match_parameter_counts": true,
+  "structured_prime_encoding": true,
+  "structured_output_encoding": true,
+  "prime_exponent_scale": 2
+}

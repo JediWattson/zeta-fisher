@@ -1,0 +1,50 @@
+{
+  "task": "prime_factor_features",
+  "probe_target": "xor23",
+  "hidden_sizes": [
+    6
+  ],
+  "num_primes": 7,
+  "epochs": 180,
+  "eval_every": 20,
+  "seeds": [
+    0,
+    1,
+    2,
+    3,
+    4
+  ],
+  "methods": [
+    "sgd",
+    "adam",
+    "adamw",
+    "ngd",
+    "zgng_joint",
+    "zgng_normalized",
+    "zgng_shared",
+    "zgng_uniform_frequency",
+    "zgng_empirical",
+    "zgng_corrected",
+    "shuffled_prime",
+    "learned_gate",
+    "uniform_gate",
+    "random_gate",
+    "sparse"
+  ],
+  "weight_lr": 0.06,
+  "meta_lr": 0.03,
+  "adam_lr": 0.03,
+  "lambda_gate": 0.1,
+  "eps": 0.001,
+  "fisher_method": "exact",
+  "budget_weight": 0.05,
+  "sparsity_weight": 0.005,
+  "similarity_weight": 0.02,
+  "usage_balance_weight": 0.002,
+  "s_constraint_weight": 0.2,
+  "device": "cpu",
+  "checkpoint": false,
+  "permutation_tests": true,
+  "match_parameter_counts": true,
+  "structured_prime_encoding": false
+}

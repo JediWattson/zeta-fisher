@@ -1,0 +1,6 @@
+torch<2.6,>=2.2
+numpy<2.2,>=1.26
+matplotlib<3.10,>=3.8
+
+[dev]
+pytest<9,>=8

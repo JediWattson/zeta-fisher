@@ -1,0 +1,29 @@
+{
+  "task": "prime_factor_features",
+  "probe_target": "xor23",
+  "hidden_sizes": [10],
+  "num_primes": 7,
+  "epochs": 180,
+  "eval_every": 20,
+  "seeds": [0, 1, 2, 3, 4],
+  "methods": [
+    "sgd",
+    "adam",
+    "adamw",
+    "ngd",
+    "spectral_zeta_s05",
+    "spectral_zeta_s075",
+    "spectral_zeta_adaptive",
+    "zipf_svd_precond",
+    "emp_svd_precond",
+    "uniform_svd_precond"
+  ],
+  "weight_lr": 0.06,
+  "adam_lr": 0.03,
+  "lambda_gate": 0.02,
+  "eps": 0.001,
+  "fisher_method": "exact",
+  "device": "cpu",
+  "checkpoint": false,
+  "match_parameter_counts": false
+}

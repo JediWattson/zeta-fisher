@@ -1,0 +1,29 @@
+# Project verification commands
+
+This repository uses a `src/` Python layout.
+
+```bash
+.venv/bin/python -m pytest
+.venv/bin/python -m zgng.benchmarks --config configs/xor_smoke.json --output results/xor_smoke
+.venv/bin/python scripts/build_dashboard.py results/xor_smoke results/xor_smoke/dashboard.html
+```
+
+If dependencies are not installed, use Python 3.12 and install the project in editable mode:
+
+```bash
+python3.12 -m venv .venv
+.venv/bin/pip install -e '.[dev]'
+```
+
+Benchmark outputs are intentionally written under `results/` and are gitignored except for `.gitkeep`.
+
+## MLX port notes (src/zgng/mlx_fsz/)
+
+- `mlx` + `datasets` are installed in `.venv` (MLX 0.32.5). WikiText-2 byte-level cache lives at `~/.cache/zgng/wikitext2/`.
+- `mx.vmap(mx.grad(...))` works for exact per-example gradients — the basis of the MLX head-Fisher implementation.
+- MLX `clip_grad_norm` returns a `(grads, norm)` tuple, unlike PyTorch.
+- `tree_flatten`/`tree_map` live in `mlx.utils`, not `mlx.core`.
+- numpy matmul/eigh on macOS Accelerate spuriously raises divide-by-zero/overflow FP warnings even for finite inputs (results verified bit-exact); kfac.py suppresses them locally with `np.errstate` + explicit isfinite checks.
+- Memory measurement: `mx.get_peak_memory()` (`mx.metal.*` deprecated).
+- 227.8M-param model trains fp32 AdamW on this M5/16GB at peak 5.5 GB, ~0.8 s/step (batch 4x256).
+- Optimizer comparison benchmark: `.venv/bin/python -m zgng.mlx_fsz.bench --mode all --steps 1500 --seeds 2` (logs to `results/mlx_fsz_bench.log`).

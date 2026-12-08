@@ -1,0 +1,48 @@
+{
+  "task": "prime_factor_probe",
+  "probe_target": "divisible2",
+  "hidden_sizes": [
+    4
+  ],
+  "num_primes": 7,
+  "epochs": 150,
+  "eval_every": 25,
+  "seeds": [
+    0,
+    1,
+    2,
+    3,
+    4
+  ],
+  "methods": [
+    "adam",
+    "adamw",
+    "ngd",
+    "zgng_normalized",
+    "prime_shared_only",
+    "zgng_shared",
+    "zgng_shared_uniform",
+    "zgng_shared_shuffled",
+    "learned_gate",
+    "uniform_gate",
+    "random_gate",
+    "sparse"
+  ],
+  "weight_lr": 0.08,
+  "meta_lr": 0.03,
+  "adam_lr": 0.03,
+  "lambda_gate": 0.1,
+  "eps": 0.001,
+  "fisher_method": "exact",
+  "budget_weight": 0.05,
+  "sparsity_weight": 0.005,
+  "similarity_weight": 0.02,
+  "usage_balance_weight": 0.002,
+  "s_constraint_weight": 0.2,
+  "device": "cpu",
+  "checkpoint": true,
+  "permutation_tests": true,
+  "match_parameter_counts": true,
+  "structured_prime_encoding": true,
+  "structured_output_encoding": false
+}

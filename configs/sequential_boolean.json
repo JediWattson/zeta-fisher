@@ -1,0 +1,43 @@
+{
+  "task": "sequential_boolean",
+  "hidden_sizes": [
+    8
+  ],
+  "num_primes": 5,
+  "epochs": 150,
+  "eval_every": 30,
+  "seeds": [
+    0,
+    1,
+    2,
+    3,
+    4
+  ],
+  "methods": [
+    "sgd",
+    "adam",
+    "adamw",
+    "ngd",
+    "zgng_joint",
+    "zgng_normalized",
+    "zgng_uniform_frequency",
+    "shuffled_prime",
+    "learned_gate",
+    "sparse"
+  ],
+  "weight_lr": 0.06,
+  "meta_lr": 0.03,
+  "adam_lr": 0.03,
+  "lambda_gate": 0.1,
+  "eps": 0.001,
+  "fisher_method": "exact",
+  "budget_weight": 0.05,
+  "sparsity_weight": 0.005,
+  "similarity_weight": 0.02,
+  "usage_balance_weight": 0.002,
+  "s_constraint_weight": 0.2,
+  "device": "cpu",
+  "checkpoint": false,
+  "permutation_tests": false,
+  "match_parameter_counts": true
+}

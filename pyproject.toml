@@ -1,0 +1,25 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "zgng"
+version = "0.1.0"
+description = "Zeta-gated natural gradient research prototype"
+requires-python = ">=3.10,<3.13"
+dependencies = [
+    "torch>=2.2,<2.6",
+    "numpy>=1.26,<2.2",
+    "matplotlib>=3.8,<3.10",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8,<9"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]
+addopts = "-q"
