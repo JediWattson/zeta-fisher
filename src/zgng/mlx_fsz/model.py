@@ -9,9 +9,9 @@ Faithful port of the PyTorch FSZ transformer design:
 - optional in-loop head gate (Mode A diagonal spectral gating)
 - K-FAC covariance capture / injection channel:
   ``cap`` (mutable dict) records per-linear inputs/outputs during the forward
-  pass; ``inj`` substitutes computed linear outputs with leaf arrays so a
-  single backward pass yields exact pre-activation gradients for every linear
-  layer simultaneously (MLX has no backward hooks).
+  pass. When gradients are taken through that forward, a custom VJP records
+  exact pre-activation cotangents under ``cap[key + ".grad"]``. ``inj`` is
+  retained as an experimental output-substitution channel.
 """
 
 import mlx.core as mx
@@ -22,11 +22,29 @@ def softmax(x, axis=-1):
     return mx.softmax(x, axis=axis)
 
 
+def _captured_linear(key, cap):
+    @mx.custom_function
+    def captured_linear(x, weight, bias):
+        return x @ weight.T + bias
+
+    @captured_linear.vjp
+    def captured_linear_vjp(primals, cotangent, output):
+        x, weight, bias = primals
+        cap[key + ".grad"] = cotangent
+        ct2 = cotangent.reshape(-1, cotangent.shape[-1])
+        x2 = x.reshape(-1, x.shape[-1])
+        return cotangent @ weight, ct2.T @ x2, ct2.sum(axis=0)
+
+    return captured_linear
+
+
 def _linear(linear, x, key, cap, inj):
-    z = linear(x)
     if cap is not None:
         cap[key + ".in"] = x
+        z = _captured_linear(key, cap)(x, linear.weight, linear.bias)
         cap[key + ".out"] = z
+    else:
+        z = linear(x)
     if inj is not None and key in inj:
         z = inj[key]
     return z
@@ -59,14 +77,7 @@ class FSZAttention(nn.Module):
         if head_scale is not None:
             ho = ho * head_scale[None, None, :, None]
         merged = ho.reshape(B, T, H * dh)
-        if cap is not None:
-            cap[prefix + ".o.in"] = merged
-        zo = self.o_proj(merged)
-        if cap is not None:
-            cap[prefix + ".o.out"] = zo
-        if inj is not None and prefix + ".o" in inj:
-            zo = inj[prefix + ".o"]
-        return zo
+        return _linear(self.o_proj, merged, prefix + ".o", cap, inj)
 
 
 class MLP(nn.Module):
@@ -78,14 +89,7 @@ class MLP(nn.Module):
     def __call__(self, x, cap=None, inj=None, prefix=""):
         z1 = _linear(self.fc1, x, prefix + ".fc1", cap, inj)
         h = nn.gelu(z1)
-        if cap is not None:
-            cap[prefix + ".fc2.in"] = h
-        z2 = self.fc2(h)
-        if cap is not None:
-            cap[prefix + ".fc2.out"] = z2
-        if inj is not None and prefix + ".fc2" in inj:
-            z2 = inj[prefix + ".fc2"]
-        return z2
+        return _linear(self.fc2, h, prefix + ".fc2", cap, inj)
 
 
 class Block(nn.Module):

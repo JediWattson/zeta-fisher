@@ -21,6 +21,10 @@ Benchmark outputs are intentionally written under `results/` and are gitignored 
 
 - `mlx` + `datasets` are installed in `.venv` (MLX 0.32.5). WikiText-2 byte-level cache lives at `~/.cache/zgng/wikitext2/`.
 - `mx.vmap(mx.grad(...))` works for exact per-example gradients — the basis of the MLX head-Fisher implementation.
+- `mx.custom_function(...).vjp` is the correct way to capture exact intermediate linear-output cotangents; replacing all linear outputs with injection leaves is not valid because downstream injections sever autodiff paths.
+- MLX `AdamW` defaults to `bias_correction=False` and decays 1D params (LayerNorm/bias); `train.py` uses `_AdamW2D` (`bias_correction=True`, weight decay on `ndim >= 2` only) to match standard transformer AdamW and `apply_directions`.
+- MLX GPU fp32 matmuls can have ~1e-3 relative error for covariance-sized reductions; K-FAC covariance accumulation therefore uses CPU fp32 matmuls.
+- With Adam grafting, fixed absolute K-FAC damping severely over-damps upper transformer layers whose `G` mean eigenvalue is `1e-7..1e-4`; `KFACZetaMLX` defaults to `damping_mode="relative", damping=0.05` and precomputes GPU `P_a, P_g` matrices on each eigensystem refresh.
 - MLX `clip_grad_norm` returns a `(grads, norm)` tuple, unlike PyTorch.
 - `tree_flatten`/`tree_map` live in `mlx.utils`, not `mlx.core`.
 - numpy matmul/eigh on macOS Accelerate spuriously raises divide-by-zero/overflow FP warnings even for finite inputs (results verified bit-exact); kfac.py suppresses them locally with `np.errstate` + explicit isfinite checks.

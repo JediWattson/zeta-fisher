@@ -1,8 +1,10 @@
 """K-FAC spectral-zeta ablations: exponent s and tokenization.
 
-Job byte:  byte-level, kfac s=1.0 (plain K-FAC) and s=0.75, 2 seeds
-           (adamw / s050 / adaptive numbers already exist)
-Job word:  word-level 16k vocab: adamw, s100, s050, adaptive, 2 seeds
+Job byte:  byte-level, kfac s=0.75 and input_white s=0.5, 2 seeds
+           (adamw / input_white_s100 / kfac_s050 / kfac_s100 / kfac_adaptive
+           are produced by zgng.mlx_fsz.bench)
+Job word:  word-level 16k vocab: adamw, input_white_s100, kfac_s050,
+           kfac_s100, kfac_adaptive
 """
 import argparse
 import json
@@ -30,8 +32,10 @@ def one_run(data, vocab, opt, seed, steps=1500):
         sinfo = None
     else:
         adaptive = opt == "kfac_adaptive"
-        sval = {"kfac_s100": 1.0, "kfac_s075": 0.75}.get(opt, 0.5)
-        kfac = KFACZetaMLX(model, adaptive=adaptive, s=sval, eig_freq=25, cov_freq=3)
+        sval = {"kfac_s100": 1.0, "kfac_s075": 0.75,
+                "input_white_s100": 1.0, "input_white_s050": 0.5}.get(opt, 0.5)
+        kfac = KFACZetaMLX(model, adaptive=adaptive, s=sval, eig_freq=25, cov_freq=1,
+                           input_only=opt.startswith("input_white"))
         hist = train_lm(model, data["train"], optimizer_name="kfac_zeta",
                         kfac=kfac, seed=seed, **kw)
         sinfo = kfac.last_stats.get("s_mean")
@@ -49,17 +53,14 @@ def main():
 
     if cfg.job == "byte":
         bdata = load_wikitext2()
-        data = {"train": bdata["train"].astype(np.int32),
-                "valid": bdata["valid"].astype(np.int32)}
-        # byte loader returns uint8 arrays — sample_batch handles indexing fine
         data = {"train": bdata["train"], "valid": bdata["valid"]}
         vocab = 256
-        opts = ["kfac_s100", "kfac_s075"]
+        opts = ["kfac_s075", "input_white_s050"]
         fname = "ablation_byte_s.json"
     else:
         tr, va, te, vocab = load_wikitext2_words()
         data = {"train": tr, "valid": va}
-        opts = ["adamw", "kfac_s100", "kfac_s050", "kfac_adaptive"]
+        opts = ["adamw", "input_white_s100", "kfac_s050", "kfac_s100", "kfac_adaptive"]
         fname = "ablation_word.json"
 
     rows = []

@@ -43,7 +43,8 @@ def run_optimizer_comparison(cfg):
     data = load_wikitext2()
     rows = []
     for seed in range(cfg.seeds):
-        for opt in ("adamw", "kfac_s050", "kfac_adaptive"):
+        for opt in ("adamw", "input_white_s100", "kfac_s050", "kfac_s100",
+                    "kfac_adaptive"):
             model = make_model(d_model=cfg.d_model, n_heads=cfg.n_heads,
                                n_layers=cfg.n_layers, d_ff=cfg.d_ff, seed=seed)
             kw = dict(steps=cfg.steps, batch_size=cfg.batch_size,
@@ -54,8 +55,11 @@ def run_optimizer_comparison(cfg):
                 hist = train_lm(model, data["train"], optimizer_name="adamw",
                                 seed=seed, **kw)
             else:
+                input_only = opt == "input_white_s100"
+                sval = 1.0 if opt in ("input_white_s100", "kfac_s100") else 0.5
                 kfac = KFACZetaMLX(model, adaptive=(opt == "kfac_adaptive"),
-                                   s=0.5, eig_freq=25, cov_freq=3)
+                                   s=sval, eig_freq=25, cov_freq=1,
+                                   input_only=input_only)
                 hist = train_lm(model, data["train"],
                                 optimizer_name="kfac_zeta", kfac=kfac,
                                 seed=seed, **kw)

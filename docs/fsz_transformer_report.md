@@ -222,16 +222,25 @@ The full stack was ported to MLX for native Apple Silicon training:
   per-example gradients via `mx.vmap(mx.grad(...))` (verified against batch gradients
   to 1e-4), one-shot and iterative Schur/OBS pruning in numpy linear algebra.
 - `kfac.py` — K-FAC spectral-zeta optimizer: input covariances `A` captured during the
-  ordinary training forward (zero extra cost), pre-activation gradient covariances `G`
-  captured through output-injection with one extra forward+backward per step,
-  factorized spectral-zeta tempering `log zeta_{G⊗A}(s) = log zeta_G + log zeta_A`,
-  adaptive exponent `s_l`, Adam grafting, Adam fallback for embeddings/norms.
-- `train.py` — AdamW baseline + manual K-FAC update path, cosine LR, grad clipping.
-- `data.py` — byte-level WikiText-2 (vocab 256).
+  ordinary training forward (zero extra cost), exact pre-activation cotangents
+  captured by custom linear VJPs during the ordinary training backward (zero extra
+  passes), scale-matched relative damping (`d_a = damping * mean(eig_A)`,
+  `d_g = damping * mean(eig_G)`, default `0.05`), factorized spectral-zeta tempering
+  `log zeta_{G⊗A}(s) = log zeta_G + log zeta_A`, adaptive exponent `s_l`, Adam
+  grafting, Adam fallback for embeddings/norms, and GPU-precomputed preconditioner
+  matrices `P_a, P_g` refreshed every `eig_freq` steps. Covariance outer products
+  are accumulated with CPU float32 matmuls because the MLX GPU fp32 matmul path
+  loses roughly 1e-3 relative accuracy on these shapes.
+- `train.py` — 2D-only decoupled AdamW baseline (`bias_correction=True`) + manual
+  K-FAC update path with matched zero-based cosine LR schedule and grad clipping.
+- `data.py` — byte-level WikiText-2 (vocab 256) and 16k-vocab word-level WikiText-2.
 - `bench.py` — optimizer comparison + post-training pruning benchmark harness.
-- `tests/test_mlx_fsz.py` — 10 tests covering per-example gradient correctness,
+- `tests/test_mlx_fsz.py` — 16 tests covering per-example gradient correctness,
   Fisher symmetry/PSD, exact clone-head Schur compensation, capture/injection
-  numerical identity, K-FAC preconditioner finiteness/shape.
+  numerical identity, exact custom-VJP parameter gradients and cotangents,
+  covariance scaling/EMA initialization, relative damping and GPU preconditioner
+  exactness, 2D-only AdamW parity, input-only whitening control behavior, and
+  K-FAC preconditioner finiteness/shape.
 
 ### Measured Apple M5 (16 GB) scaling numbers
 
@@ -250,34 +259,64 @@ Implications:
   on models up to ~250M-400M (pruning itself is far cheaper than training:
   Fisher estimation on calibration batches + tiny `(L·H)²` matrix algebra).
 
-### MLX optimizer comparison (5M-param model, byte-level WikiText-2, 1500 steps, 2 seeds)
+### Corrected MLX optimizer comparison (5M-param model, byte-level WikiText-2, 1500 steps, 2 seeds)
 
-`d_model=256, n_layers=6, n_heads=8, d_ff=1024` (~5M params), AdamW vs K-FAC
-spectral-zeta with Adam grafting, identical data ordering per seed:
+The optimizer numbers originally reported here were **wrong** for two independent
+reasons. First, output injection replaced all tracked linear outputs at once, so
+downstream injections severed autodiff paths; in byte-level runs every non-head
+`G` covariance was exactly zero. Second, the MLX AdamW baseline used MLX's
+nonstandard `bias_correction=False` default (and decayed 1D LayerNorm/bias
+parameters). Furthermore, an intermediate fix with fixed absolute damping
+(`damping=3e-3`) suffered a 100×–1,000× effective-damping confound between full
+K-FAC (`d_a/a_mean ≈ 5×–58×`, `d_g/g_mean ≈ 5×–332×` by step 250) and the
+`G = I` input-whitening control (`d_a/a_mean ≈ 0.055`), artificially collapsing
+upper layers of full K-FAC back toward Adam and forcing `s → 1.0`.
 
-| Optimizer | Eval loss (mean ± sd) | Eval PPL | Sec/step |
-|---|---|---|---|
-| `adamw` | 2.466 ± 0.007 | 11.78 | 0.040–0.089 |
-| `kfac_s050` | 1.763 ± 0.010 | 5.83 | 0.23–0.27 |
-| `kfac_adaptive` | **1.707 ± 0.016** | **5.51** | 0.27 |
+Corrected runs below use exact custom-VJP cotangent capture, mean-loss-rescaled
+`G` covariances, proper covariance-EMA initialization/bias correction,
+scale-matched relative damping (`damping=0.05`), GPU-precomputed `P_a, P_g`
+preconditioners, 2D-only decoupled AdamW with `bias_correction=True`, matched
+zero-based LR scheduler indexing, `cov_freq=1`, and strictly non-concurrent
+execution for clean timings.
 
-**Controls (seed 0):**
-- Time-matched AdamW: 6000 steps in 346 s wall-clock (≈ the 350 s K-FAC run):
-  eval **1.951** (ppl 7.04) — 4× the steps at equal wall time still does not
-  catch up to K-FAC spectral-zeta at 1500 steps.
-- AdamW with 10× LR (1e-2, 1500 steps): eval **2.562** — *worse*, so the K-FAC
-  gain is not a step-size artifact. (Grafting also rescales preconditioned
-  directions to Adam-direction norms by construction.)
+`d_model=256, n_layers=6, n_heads=8, d_ff=1024` (~5M params), identical data
+ordering per seed:
 
-**Interpretation, honestly scoped:** byte-level LM input statistics are
-extremely heavy-tailed/Zipfian — exactly the ill-conditioned curvature regime
-where the earlier torch MLP experiments showed spectral-zeta tempering
-outperforming both AdamW and standard K-FAC. The present win is consistent
-with that story and is the first large transformer-training win for the
-repo's optimizer, but it should not yet be extrapolated to BPE/word-level
-tokenization or well-conditioned large-scale training without further tests.
+| Optimizer | Eval loss (mean ± sd) | Eval PPL | Clean sec/step | Wall time (1500 steps) |
+|---|---|---|---|---|
+| `adamw` | 1.658 ± 0.009 | 5.25 | 0.042 | ~63 s |
+| `input_white_s100` | 1.487 ± 0.010 | 4.43 | 0.095 | ~143 s |
+| `kfac_s100` | 1.442 ± 0.005 | 4.23 | 0.155 | ~233 s |
+| `kfac_adaptive` (`s_mean≈0.96`) | 1.431 ± 0.004 | 4.18 | 0.148 | ~222 s |
+| `kfac_s050` | **1.430 ± 0.008** | **4.18** | 0.150 | ~225 s |
 
-### MLX post-training iterative-Schur pruning (AdamW-trained 5M model, 48 heads, zero-shot)
+`input_white_s100` uses the same input-covariance machinery and relative damping
+(`0.05`) but replaces the output-cotangent factor `G` by identity, isolating
+input-covariance whitening from full Kronecker curvature.
+
+**Controls (seed 0, non-concurrent):**
+- Time-matched AdamW vs `input_white_s100` (3400 steps, 139.9 s vs 140.9 s):
+  eval **1.475** (ppl 4.37) vs `1.494` — AdamW leads by 0.020 nats at equal wall time.
+- Time-matched AdamW vs `kfac_adaptive`/`kfac_s050` (5300 steps, 218.2 s vs
+  222–227 s): eval **1.408** (ppl 4.09) vs `1.434`/`1.435` — AdamW still leads
+  byte-level wall-clock by 0.026 nats because byte-level AdamW steps are very
+  cheap (`3.5×` per-step ratio).
+- AdamW with MLX's original `bias_correction=False` behavior: eval **2.464**
+  (ppl 11.75), reproducing the old 2.466 baseline and explaining most of the
+  formerly reported gap.
+
+**Interpretation, honestly scoped:** once damping is scale-matched, full K-FAC
+genuinely beats both AdamW (−0.228 nats) and input-covariance whitening
+(−0.058 nats) at matched steps, and tempered exponents (`s=0.5`/`0.75`/`adaptive`)
+beat untempered `s=1.0` on both seeds. However, on small byte-level models AdamW
+still wins narrowly on wall-clock time (~3.1× step-efficiency gain vs ~3.5×
+per-step wall cost).
+
+### MLX post-training iterative-Schur pruning (legacy AdamW-trained 5M model, 48 heads, zero-shot)
+
+The pruning base checkpoint was trained before the AdamW bias-correction fix;
+this does not affect the Fisher/Schur pruning mathematics, but the absolute
+base loss below is the legacy 2.47 model rather than a corrected-AdamW model.
 
 | Fraction of 48 heads hard-skipped | random | kl_diag | schur_oneshot | schur_iter2 |
 |---|---|---|---|---|
@@ -292,40 +331,61 @@ tokenization or well-conditioned large-scale training without further tests.
 (vs +0.920 random). On this real LM task the Fisher-ranked methods are nearly
 lossless and the Schur-vs-diagonal gap is small (redundancy is distributed
 across many heads rather than concentrated in clone pairs as in the synthetic
-task, where Schur compensation was decisively better). Timing of the
-kfac_adaptive seed-1 cell above is inflated by concurrent benchmark jobs;
-use the seed-0 numbers as the cleaner per-step estimate.
+task, where Schur compensation was decisively better).
 
-### K-FAC ablations: exponent s and tokenization (2 seeds each, 1500 steps)
+### Corrected K-FAC/input-whitening ablations (1500 steps, 2 seeds each)
 
-**Byte-level WikiText-2 eval CE:**
+**Byte-level WikiText-2 eval CE (relative damping `0.05`):**
 
-| adamw | kfac s=0.5 | kfac s=0.75 | kfac s=1.0 | kfac adaptive |
-|---|---|---|---|---|
-| 2.466 ± 0.007 | 1.763 ± 0.010 | 1.727 ± 0.014 | 1.709 ± 0.007 | **1.707 ± 0.016** |
-
-**Word-level WikiText-2 (16k vocab) eval CE:**
-
-| adamw | kfac s=0.5 | kfac s=1.0 | kfac adaptive |
+| Method | Eval CE (mean ± sd) | Eval PPL | Clean sec/step |
 |---|---|---|---|
-| 5.567 ± 0.001 | 5.075 ± 0.042 | **5.012 ± 0.011** | 5.022 ± 0.002 |
+| `adamw` | 1.658 ± 0.009 | 5.25 | 0.042 |
+| `input_white_s050` | 1.542 ± 0.005 | 4.67 | 0.093 |
+| `input_white_s100` | 1.487 ± 0.010 | 4.43 | 0.095 |
+| `kfac_s100` | 1.442 ± 0.005 | 4.23 | 0.155 |
+| `kfac_adaptive` (`s_mean≈0.96`) | 1.431 ± 0.004 | 4.18 | 0.148 |
+| `kfac_s075` | **1.430 ± 0.000** | **4.18** | 0.148 |
+| `kfac_s050` | **1.430 ± 0.008** | **4.18** | 0.150 |
+
+**Word-level WikiText-2 (16k vocab) eval CE (relative damping `0.05`):**
+
+| Method | Eval CE (mean ± sd) | Eval PPL | Clean sec/step |
+|---|---|---|---|
+| `adamw` | 4.977 ± 0.016 | 145.1 | 0.075 |
+| `input_white_s100` | 4.673 ± 0.002 | 107.0 | 0.134 |
+| `kfac_s100` | 4.570 ± 0.002 | 96.5 | 0.179 |
+| `kfac_adaptive` (`s_mean≈0.99`) | 4.557 ± 0.004 | 95.3 | 0.179 |
+| `kfac_s050` | **4.526 ± 0.005** | **92.3** | 0.181 |
+
+**Word-level time-matched AdamW control (seed 0, non-concurrent):**
+3600 steps in **273.1 s** (`0.076 s/step`, matching `kfac_s050`'s ~272 s):
+eval **4.610** (ppl 100.5). All three full-K-FAC variants beat time-matched
+AdamW in wall-clock time on 16k-vocab word-level, with `kfac_s050` ahead by
+**−0.088 nats** (`4.522` vs `4.610`, ppl 92.0 vs 100.5).
 
 Figure: `results/mlx_fsz/kfac_ablation.png`. Findings:
 
-1. **The K-FAC win replicates across tokenizations** (-0.76 nats byte, -0.55 nats
-   word at matched steps; ppl 261→150 word-level), so it is not a byte-encoding artifact.
-2. **s=1.0 (full inverse, standard K-FAC) is best or tied-best everywhere**;
-   tempering (s<1) monotonically costs a little on byte-level and slightly more on
-   word-level. The win is driven by Kronecker curvature preconditioning itself,
-   NOT by spectral-zeta tempering on these transformer LM tasks — consistent with
-   the torch MLP results where tempering only helped in noisy/ill-conditioned regimes.
-3. **The adaptive exponent mechanism works as designed**: it selects s→1.0 on
-   every layer here (post-damping spectra are not ill-conditioned enough to warrant
-   tempering) and thereby matches the best configuration automatically.
-4. Implementation scaling fix: full K-FAC tracking of a large-vocab output head is
-   infeasible (16001² eigensystem); `KFACZetaMLX` now skips linears with
-   `out_dim > max_out_dim` (Adam fallback), which is standard practice.
-
-Caveats: 5M-param models, 1500 steps, 2 seeds, single batch/LR configuration;
-K-FAC costs ~3-6× AdamW per step in this implementation (numpy covariance updates
-+ one extra injection forward/backward every cov_freq steps — optimizable).
+1. **Full K-FAC genuinely beats both AdamW and input-only whitening at matched
+   steps across both tokenizations** once damping is scale-matched (−0.228 nats
+   byte / −0.451 nats word vs AdamW; −0.058 nats byte / −0.147 nats word beyond
+   `input_white_s100`).
+2. **Spectral-zeta tempering (`s < 1`) helps full K-FAC on both byte and word
+   LM tasks** when lightly damped (`damping=0.05` relative): `s=0.5`–`0.75`
+   beats untempered `s=1.0` on every seed (−0.012 nats byte, −0.044 nats word),
+   whereas input-only whitening remains monotone with `s=1.0` best. The current
+   `adaptive` heuristic (`target_log_spread=1.5`) stays near `s≈0.96–0.99`,
+   matching `s=0.5` on byte-level but under-tempering on word-level.
+3. **Wall-clock competitiveness depends on the step-overhead ratio**: on
+   byte-level (`3.5×` per-step cost), time-matched AdamW still wins narrowly
+   (`1.408` vs `1.434`); on 16k-vocab word-level, where the LM head increases
+   AdamW's own step cost (`2.4×` per-step ratio), full K-FAC wins on wall clock
+   (`4.522` vs `4.610`).
+4. **Remaining caveats**:
+   - Single LR/WD/batch configuration (`lr=3e-3, wd=0.1, batch=16, seq=128`,
+     1500 steps, 5M params); no post-fix hyperparameter sweep for either AdamW
+     or K-FAC.
+   - `G` is accumulated from ground-truth targets (Empirical Fisher), not
+     predictive-distribution samples (True Fisher).
+   - `evaluate_quick` evaluates on the first 16 validation batches (32,768 tokens).
+   - On 16k-vocab word-level, the LM head exceeds `max_out_dim=2048` and uses
+     the Adam fallback.

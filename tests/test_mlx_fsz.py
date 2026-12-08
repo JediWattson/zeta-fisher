@@ -1,11 +1,10 @@
 """Tests for the MLX FSZ transformer stack."""
 
-import mlx.core as mx
-import mlx.nn as nn
 import numpy as np
 import pytest
 
-mlx = pytest.importorskip("mlx.core")
+mx = pytest.importorskip("mlx.core")
+import mlx.nn as nn
 
 from zgng.mlx_fsz.model import FSZTransformerMLX, cross_entropy_loss, per_example_loss_fn
 from zgng.mlx_fsz.fisher import (compute_joint_head_fisher, greedy_schur_pruning,
@@ -43,25 +42,18 @@ def test_forward_shapes_and_causal():
     assert float(diff) < 1e-5
 
 
-def test_head_scales_zero_kills_grad_path():
+def test_head_scales_zero_changes_forward_loss():
     model = tiny_model()
     x, y = batch()
-    scales = model.default_head_scales()
-    scales = scales.at[0].multiply(0.0) if hasattr(scales, "at") else scales
-    # zero out layer 0 heads manually
-    s_np = np.array(scales)
+    s_np = np.array(model.default_head_scales())
     s_np[0] = 0.0
     scales = mx.array(s_np)
 
-    def f(s):
-        return cross_entropy_loss(model(x, head_scales=s), y)
-
-    loss, g = mx.value_and_grad(f)(scales)
-    mx.eval(loss, g)
-    # grad wrt already-zero scales in layer 0 may be nonzero (directional),
-    # but loss must match manual head ablation
-    base = cross_entropy_loss(model(x), y)
-    assert float(loss) != float(base) or True  # smoke: forward runs
+    loss_zero = cross_entropy_loss(model(x, head_scales=scales), y)
+    loss_base = cross_entropy_loss(model(x), y)
+    mx.eval(loss_zero, loss_base)
+    assert mx.isfinite(loss_zero)
+    assert float(mx.abs(loss_zero - loss_base)) > 0.0
 
 
 def test_per_example_grads_match_batch_grad():
@@ -139,10 +131,85 @@ def test_capture_and_injection_numerically_identical():
     assert float(mx.abs(z1 - z2).max()) < 1e-5
 
 
+def test_capture_preserves_parameter_gradients():
+    model = tiny_model()
+    x, y = batch()
+    cap = {}
+
+    def capped_loss(m, xx, yy):
+        cap.clear()
+        return cross_entropy_loss(m(xx, cap=cap), yy)
+
+    def plain_loss(m, xx, yy):
+        return cross_entropy_loss(m(xx), yy)
+
+    loss_cap, grads_cap = nn.value_and_grad(model, capped_loss)(model, x, y)
+    loss_plain, grads_plain = nn.value_and_grad(model, plain_loss)(model, x, y)
+    mx.eval(loss_cap, grads_cap, loss_plain, grads_plain)
+    assert float(mx.abs(loss_cap - loss_plain)) < 1e-7
+
+    import mlx.utils
+    cap_map = dict(mlx.utils.tree_flatten(grads_cap))
+    plain_map = dict(mlx.utils.tree_flatten(grads_plain))
+    assert set(cap_map) == set(plain_map)
+    for key in cap_map:
+        assert float(mx.abs(cap_map[key] - plain_map[key]).max()) < 1e-6
+
+
+def test_captured_cotangents_match_single_injection_gradients():
+    model = tiny_model()
+    x, y = batch()
+    cap = {}
+
+    def capped_loss(m, xx, yy):
+        cap.clear()
+        return cross_entropy_loss(m(xx, cap=cap), yy)
+
+    loss, grads = nn.value_and_grad(model, capped_loss)(model, x, y)
+    mx.eval(loss, grads)
+    assert sum(k.endswith(".grad") for k in cap) == len(model.linear_keys())
+
+    for key in model.linear_keys():
+        inj = {key: mx.array(np.array(cap[key + ".out"]))}
+
+        def injected_loss(inj_dict):
+            return cross_entropy_loss(model(x, inj=inj_dict), y)
+
+        exact = mx.grad(injected_loss)(inj)[key]
+        captured = cap[key + ".grad"]
+        mx.eval(exact, captured)
+        assert float(mx.abs(exact - captured).max()) < 5e-6, key
+
+
 def test_kfac_param_path():
     assert param_path("head") == ("head",)
     assert param_path("b2.attn.q") == ("blocks", 2, "attn", "q_proj")
     assert param_path("b3.mlp.fc1") == ("blocks", 3, "mlp", "fc1")
+
+
+def test_kfac_covariance_scaling_and_ema_initialization():
+    model = tiny_model()
+    x, y = batch(B=4, T=16)
+    cap = {}
+    loss_and_grad = nn.value_and_grad(
+        model, lambda m, xx, yy: cross_entropy_loss(m(xx, cap=cap), yy))
+    loss, grads = loss_and_grad(model, x, y)
+    mx.eval(loss, grads)
+    decay = 0.95
+    kfac = KFACZetaMLX(model, adaptive=True, ema_decay=decay)
+    kfac.process_step(cap, 1)
+
+    key = "b0.attn.q"
+    xa = np.asarray(cap[key + ".in"], dtype=np.float32).reshape(-1, 32)
+    xa = np.concatenate([xa, np.ones((xa.shape[0], 1), dtype=np.float32)], axis=1)
+    with np.errstate(all="ignore"):
+        expected_a = (1 - decay) * (xa.T @ xa) / xa.shape[0]
+    assert np.allclose(kfac.state[key]["A"], expected_a, rtol=1e-5, atol=1e-7)
+
+    gz = np.asarray(cap[key + ".grad"], dtype=np.float32).reshape(-1, 32)
+    with np.errstate(all="ignore"):
+        expected_g = (1 - decay) * (gz.T @ gz) * gz.shape[0]
+    assert np.allclose(kfac.state[key]["G"], expected_g, rtol=1e-5, atol=1e-7)
 
 
 def test_kfac_precondition_finite_and_shaped():
@@ -154,7 +221,9 @@ def test_kfac_precondition_finite_and_shaped():
     loss, grads = loss_and_grad(model, x, y)
     mx.eval(loss, grads)
     kfac = KFACZetaMLX(model, adaptive=True)
-    kfac.process_step(model, cap, x, y, 1)
+    kfac.process_step(cap, 1)
+    non_head_traces = [np.trace(kfac.state[k]["G"]) for k in kfac.keys if k != "head"]
+    assert all(tr > 0.0 for tr in non_head_traces)
     dirs = kfac.precondition(model, grads, lr=1e-3, step=1)
     import mlx.utils
     leaves = [v for _, v in mlx.utils.tree_flatten(dirs)]
@@ -165,6 +234,113 @@ def test_kfac_precondition_finite_and_shaped():
     assert set(gmap) == set(dmap)
     for k in gmap:
         assert gmap[k].shape == dmap[k].shape
+
+
+def test_input_only_kfac_uses_identity_output_factor():
+    model = tiny_model()
+    x, y = batch(B=4, T=16)
+    cap = {}
+    loss_and_grad = nn.value_and_grad(
+        model, lambda m, xx, yy: cross_entropy_loss(m(xx, cap=cap), yy))
+    loss, grads = loss_and_grad(model, x, y)
+    mx.eval(loss, grads)
+    kfac = KFACZetaMLX(model, s=1.0, adaptive=False, input_only=True)
+    kfac.process_step(cap, 1)
+    assert all(kfac.state[k]["G"] is None for k in kfac.keys)
+    dirs = kfac.precondition(model, grads, lr=1e-3, step=1)
+    key = "b0.attn.q"
+    dim = kfac.out_dims[key]
+    assert np.allclose(kfac.state[key]["q_g"], np.eye(dim))
+    assert np.allclose(kfac.state[key]["eig_g"], kfac.state[key]["eig_g"][0])
+    import mlx.utils
+    leaves = [v for _, v in mlx.utils.tree_flatten(dirs)]
+    assert all(bool(mx.all(mx.isfinite(v))) for v in leaves)
+
+
+def test_kfac_relative_damping_and_gpu_precondition_matches_eigenspace():
+    import mlx.utils
+    from zgng.mlx_fsz.kfac import flat_path
+
+    model = tiny_model()
+    x, y = batch(B=4, T=16)
+    cap = {}
+    loss_and_grad = nn.value_and_grad(
+        model, lambda m, xx, yy: cross_entropy_loss(m(xx, cap=cap), yy))
+    loss, grads = loss_and_grad(model, x, y)
+    mx.eval(loss, grads)
+
+    orig_grads = {k: np.array(v, copy=True)
+                  for k, v in mlx.utils.tree_flatten(grads)}
+    kfac = KFACZetaMLX(model, s=0.75, adaptive=False,
+                       damping=0.05, damping_mode="relative")
+    kfac.process_step(cap, 1)
+    dirs = kfac.precondition(model, grads, lr=1e-3, step=1)
+    mx.eval(dirs)
+
+    # Caller's grads tree must not be mutated in place
+    for k, v in mlx.utils.tree_flatten(grads):
+        assert np.array_equal(np.asarray(v), orig_grads[k])
+
+    key = "b0.attn.q"
+    st = kfac.state[key]
+    bc = 1.0 - kfac.decay
+    a_hat = 0.5 * (st["A"].astype(np.float64) + st["A"].astype(np.float64).T) / bc
+    g_hat = 0.5 * (st["G"].astype(np.float64) + st["G"].astype(np.float64).T) / bc
+    ea = np.maximum(np.linalg.eigvalsh(a_hat), 0.0)
+    eg = np.maximum(np.linalg.eigvalsh(g_hat), 0.0)
+    assert np.allclose(st["eig_a"], ea + 0.05 * ea.mean(), rtol=1e-6)
+    assert np.allclose(st["eig_g"], eg + 0.05 * eg.mean(), rtol=1e-6)
+
+    # Verify GPU precomputed P_g @ grad_aug @ P_a matches float64 eigenspace reference
+    wp = flat_path(param_path(key) + ("weight",))
+    bp = flat_path(param_path(key) + ("bias",))
+    bc1 = 1.0 - kfac.b1
+    bc2 = 1.0 - kfac.b2
+    m_w = np.asarray(kfac.adam_m[wp] / bc1, dtype=np.float64)
+    m_b = np.asarray(kfac.adam_m[bp] / bc1, dtype=np.float64)
+    grad_aug = np.concatenate([m_w, m_b[:, None]], axis=1)
+    a_w = m_w / (np.sqrt(np.asarray(kfac.adam_v[wp] / bc2, dtype=np.float64)) + kfac.adam_eps)
+    a_b = m_b / (np.sqrt(np.asarray(kfac.adam_v[bp] / bc2, dtype=np.float64)) + kfac.adam_eps)
+    adam_aug = np.concatenate([a_w, a_b[:, None]], axis=1)
+    with np.errstate(all="ignore"):
+        proj = st["q_g"].T @ grad_aug @ st["q_a"]
+        scaled = proj * (st["eig_g"] ** (-0.75))[:, None] * (st["eig_a"] ** (-0.75))[None, :]
+        ref = st["q_g"] @ scaled @ st["q_a"].T
+    ref = ref * (np.linalg.norm(adam_aug) / np.linalg.norm(ref))
+
+    dmap = dict(mlx.utils.tree_flatten(dirs))
+    got = np.concatenate([np.asarray(dmap[wp], dtype=np.float64),
+                          np.asarray(dmap[bp], dtype=np.float64)[:, None]], axis=1)
+    rel_err = np.linalg.norm(got - ref) / np.linalg.norm(ref)
+    assert rel_err < 5e-3
+
+    # Exact fp32 verification on CPU (without Metal fast-accumulation rounding)
+    prev_dev = mx.default_device()
+    mx.set_default_device(mx.cpu)
+    try:
+        kfac_cpu = KFACZetaMLX(model, s=0.75, adaptive=False,
+                               damping=0.05, damping_mode="relative")
+        kfac_cpu.process_step(cap, 1)
+        dirs_cpu = kfac_cpu.precondition(model, grads, lr=1e-3, step=1)
+        mx.eval(dirs_cpu)
+    finally:
+        mx.set_default_device(prev_dev)
+    dmap_cpu = dict(mlx.utils.tree_flatten(dirs_cpu))
+    got_cpu = np.concatenate([np.asarray(dmap_cpu[wp], dtype=np.float64),
+                              np.asarray(dmap_cpu[bp], dtype=np.float64)[:, None]], axis=1)
+    assert np.linalg.norm(got_cpu - ref) / np.linalg.norm(ref) < 1e-5
+
+
+def test_adamw_skips_weight_decay_on_1d_params():
+    from zgng.mlx_fsz.train import _AdamW2D
+
+    opt = _AdamW2D(learning_rate=0.1, weight_decay=0.5, bias_correction=True)
+    params = {"w": mx.ones((4, 4)), "b": mx.ones((4,))}
+    grads = {"w": mx.zeros((4, 4)), "b": mx.zeros((4,))}
+    updated = opt.apply_gradients(grads, params)
+    mx.eval(updated)
+    assert np.allclose(np.asarray(updated["w"]), 0.95)
+    assert np.allclose(np.asarray(updated["b"]), 1.0)
 
 
 def test_gate_mode_forward():

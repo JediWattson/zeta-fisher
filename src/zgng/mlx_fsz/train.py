@@ -23,6 +23,20 @@ def make_lr_schedule(base_lr, warmup, total_steps):
     return optim.join_schedules([warm, cos], [warmup])
 
 
+class _AdamW2D(optim.Adam):
+    """Decoupled AdamW applying weight decay only to >=2D parameters."""
+
+    def __init__(self, *, weight_decay=0.0, **kwargs):
+        super().__init__(**kwargs)
+        self.weight_decay = weight_decay
+
+    def apply_single(self, gradient, parameter, state):
+        if self.weight_decay and parameter.ndim >= 2:
+            lr = self.learning_rate.astype(gradient.dtype)
+            parameter = parameter * (1.0 - lr * self.weight_decay)
+        return super().apply_single(gradient, parameter, state)
+
+
 def apply_directions(model, dirs, lr, weight_decay):
     def upd(p, d):
         if weight_decay and p.ndim >= 2:
@@ -35,7 +49,7 @@ def apply_directions(model, dirs, lr, weight_decay):
 def train_lm(model, train_data, *, steps, batch_size, seq_len, lr=3e-3,
              weight_decay=0.1, warmup=100, clip_norm=1.0, seed=0,
              optimizer_name="adamw", log_every=100, eval_data=None,
-             eval_every=500, kfac=None):
+             eval_every=500, kfac=None, adam_bias_correction=True):
     """Train ``model`` on byte-level LM data.
 
     ``optimizer_name``: 'adamw' or 'kfac_zeta'. For 'kfac_zeta', pass a
@@ -45,13 +59,14 @@ def train_lm(model, train_data, *, steps, batch_size, seq_len, lr=3e-3,
     rng = np.random.default_rng(seed)
     lr_sched = make_lr_schedule(lr, warmup, steps)
     use_kfac = optimizer_name == "kfac_zeta"
-    optimizer = None if use_kfac else optim.AdamW(learning_rate=lr_sched,
-                                                  weight_decay=weight_decay)
+    optimizer = None if use_kfac else _AdamW2D(learning_rate=lr_sched,
+                                               weight_decay=weight_decay,
+                                               bias_correction=adam_bias_correction)
 
     cap = {}
     def loss_fn(m, x, y):
         cap.clear()
-        return cross_entropy_loss(m(x, cap=cap), y)
+        return cross_entropy_loss(m(x, cap=cap if use_kfac else None), y)
 
     loss_and_grad = nn.value_and_grad(model, loss_fn)
 
@@ -60,16 +75,16 @@ def train_lm(model, train_data, *, steps, batch_size, seq_len, lr=3e-3,
     t0 = time.time()
     for step in range(1, steps + 1):
         xb, yb = sample_batch(train_data, batch_size, seq_len, rng)
+        cur_lr = float(lr_sched(step - 1))  # match MLX Optimizer's zero-based step
         loss, grads = loss_and_grad(model, xb, yb)
         if clip_norm is not None:
             grads, _ = optim.clip_grad_norm(grads, clip_norm)
         if use_kfac:
             mx.eval(loss, grads)  # realize capture arrays
-            kfac.process_step(model, cap, xb, yb, step)
-            cur_lr = float(lr_sched(step))
+            kfac.process_step(cap, step)
             grads = kfac.precondition(model, grads, cur_lr, step)
             apply_directions(model, grads, cur_lr, weight_decay)
-            mx.eval(model.parameters())
+            mx.eval(model.parameters(), kfac.adam_m, kfac.adam_v)
         else:
             optimizer.update(model, grads)
             mx.eval(model.parameters(), optimizer.state)
@@ -77,7 +92,7 @@ def train_lm(model, train_data, *, steps, batch_size, seq_len, lr=3e-3,
             lv = float(loss)
             history["loss"].append(lv)
             history["step"].append(step)
-            print(f"step {step:5d}  loss {lv:.4f}  lr {float(lr_sched(step)):.2e}",
+            print(f"step {step:5d}  loss {lv:.4f}  lr {cur_lr:.2e}",
                   flush=True)
         if eval_data is not None and step % eval_every == 0:
             ev = evaluate_quick(model, eval_data, seq_len)
