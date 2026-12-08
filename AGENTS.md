@@ -12,7 +12,7 @@ If dependencies are not installed, use Python 3.12 and install the project in ed
 
 ```bash
 python3.12 -m venv .venv
-.venv/bin/pip install -e '.[dev]'
+.venv/bin/pip install -e '.[dev,mlx]'  # mlx extra = Apple Silicon only; torch-only machines can use .[dev]
 ```
 
 Benchmark outputs are intentionally written under `results/` and are gitignored except for `.gitkeep`.

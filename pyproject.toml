@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "zgng"
 version = "0.1.0"
-description = "Zeta-gated natural gradient research prototype"
+description = "zeta-fisher: Fisher-geometry training and pruning research (PyTorch + MLX)"
 requires-python = ">=3.10,<3.13"
 dependencies = [
     "torch>=2.2,<2.6",
@@ -15,6 +15,7 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = ["pytest>=8,<9"]
+mlx = ["mlx>=0.32,<1", "datasets>=3,<6"]
 
 [tool.setuptools.packages.find]
 where = ["src"]

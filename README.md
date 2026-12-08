@@ -55,7 +55,7 @@ transformers, with two positive results that survived every control:
 
 ```bash
 python3.12 -m venv .venv
-.venv/bin/pip install -e '.[dev]'
+.venv/bin/pip install -e '.[dev,mlx]'   # mlx extra is Apple-Silicon-only
 .venv/bin/python -m pytest -q          # 59 passing
 ```
 
