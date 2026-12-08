@@ -236,6 +236,79 @@ def test_kfac_precondition_finite_and_shaped():
         assert gmap[k].shape == dmap[k].shape
 
 
+def test_kfac_gpu_cov_device_end_to_end():
+    model = tiny_model()
+    x, y = batch(B=4, T=16)
+    cap = {}
+    loss_and_grad = nn.value_and_grad(
+        model, lambda m, xx, yy: cross_entropy_loss(m(xx, cap=cap), yy))
+    loss, grads = loss_and_grad(model, x, y)
+    mx.eval(loss, grads)
+    kfac = KFACZetaMLX(model, s=0.5, adaptive=False, cov_device="gpu")
+    kfac.process_step(cap, 1)
+    kfac.process_step(cap, 2)
+    # Covariance EMAs remain GPU-resident mx.arrays and q/k/v share one buffer
+    assert all(isinstance(kfac.state[k]["A"], mx.array) for k in kfac.keys)
+    assert all(isinstance(kfac.state[k]["G"], mx.array) for k in kfac.keys)
+    assert kfac.state["b0.attn.q"]["A"] is kfac.state["b0.attn.k"]["A"]
+    assert kfac.state["b0.attn.q"]["A"] is kfac.state["b0.attn.v"]["A"]
+    assert all(np.isfinite(kfac.state[k]["A"]).all() for k in kfac.keys)
+
+    kfac_cpu = KFACZetaMLX(model, s=0.5, adaptive=False, cov_device="cpu")
+    kfac_cpu.process_step(cap, 1)
+    kfac_cpu.process_step(cap, 2)
+    for k in kfac.keys:
+        assert np.allclose(np.asarray(kfac.state[k]["A"]), kfac_cpu.state[k]["A"],
+                           rtol=2e-3, atol=1e-5)
+        assert np.allclose(np.asarray(kfac.state[k]["G"]), kfac_cpu.state[k]["G"],
+                           rtol=2e-3, atol=1e-5)
+
+    dirs = kfac.precondition(model, grads, lr=1e-3, step=2)
+    assert kfac.state["b0.attn.q"]["P_a"] is kfac.state["b0.attn.k"]["P_a"]
+    import mlx.utils
+    leaves = [v for _, v in mlx.utils.tree_flatten(dirs)]
+    assert all(bool(mx.all(mx.isfinite(v))) for v in leaves)
+
+
+def test_kfac_max_out_dim_and_zero_lr_refresh_schedule():
+    model = tiny_model()  # d_model=32, d_ff=64, vocab=64
+    # Default max_out_dim=4096 keeps wider MLPs (e.g. d_ff=2560 at 50M) tracked;
+    # setting max_out_dim=48 symmetrically skips head (out=64) AND fc1/fc2 (d_ff=64).
+    kfac_sym = KFACZetaMLX(model, max_out_dim=48)
+    assert "head" in kfac_sym.skipped_keys
+    assert "b0.mlp.fc1" in kfac_sym.skipped_keys
+    assert "b0.mlp.fc2" in kfac_sym.skipped_keys
+    assert "b0.attn.q" in kfac_sym.keys
+
+    x, y = batch(B=4, T=16)
+    cap = {}
+    loss_and_grad = nn.value_and_grad(
+        model, lambda m, xx, yy: cross_entropy_loss(m(xx, cap=cap), yy))
+    loss, grads = loss_and_grad(model, x, y)
+    mx.eval(loss, grads)
+
+    kfac = KFACZetaMLX(model, s=0.5, adaptive=False, eig_freq=100)
+    kfac.process_step(cap, 1)
+    # Zero-LR step updates Adam moments without wasting an eigendecomposition
+    _ = kfac.precondition(model, grads, lr=0.0, step=1)
+    assert kfac._last_eig_step is None
+    assert kfac.state["b0.attn.q"]["P_a"] is None
+    assert len(kfac.adam_m) > 0
+
+    # First nonzero-LR step refreshes immediately
+    kfac.process_step(cap, 2)
+    _ = kfac.precondition(model, grads, lr=1e-4, step=2)
+    assert kfac._last_eig_step == 2
+    assert kfac.state["b0.attn.q"]["P_a"] is not None
+
+    # Coarse eig_freq>25 performs one bootstrap refresh once a_count >= 20
+    for stp in range(3, 21):
+        kfac.process_step(cap, stp)
+    _ = kfac.precondition(model, grads, lr=1e-3, step=20)
+    assert kfac._warmup_refreshed is True
+    assert kfac._last_eig_step == 20
+
+
 def test_input_only_kfac_uses_identity_output_factor():
     model = tiny_model()
     x, y = batch(B=4, T=16)

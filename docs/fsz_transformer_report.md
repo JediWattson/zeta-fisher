@@ -387,5 +387,77 @@ Figure: `results/mlx_fsz/kfac_ablation.png`. Findings:
    - `G` is accumulated from ground-truth targets (Empirical Fisher), not
      predictive-distribution samples (True Fisher).
    - `evaluate_quick` evaluates on the first 16 validation batches (32,768 tokens).
-   - On 16k-vocab word-level, the LM head exceeds `max_out_dim=2048` and uses
+   - On 16k-vocab word-level, the LM head exceeds `max_out_dim` (`4096`) and uses
      the Adam fallback.
+
+
+### Width-scaling rung: 5M → 25.7M params (`d_model=512, n_layers=8, d_ff=2048`, byte WikiText-2)
+
+**Scaling infrastructure & cost walls:**
+- **Cubic eigendecomposition wall**: `np.linalg.eigh` runs on CPU/Accelerate
+  (MLX has no eigensolver) and is dominated at width by `mlp.fc1`'s `G`
+  (`d_ff × d_ff`) and `mlp.fc2`'s `A` (`(d_ff+1) × (d_ff+1)`): at `d_ff=2048`,
+  sixteen `~2048×2048` decompositions take ~10 s per full refresh (~95% of
+  refresh time). `--eig_freq 100` amortizes this, skips wasted refreshes on
+  zero-LR warmup step 1, and performs one bootstrap refresh at `a_count = 20`
+  (one `0.95`-EMA horizon) so warmup does not freeze a 1-batch random-init
+  preconditioner.
+- **GPU-resident covariance EMAs (`--cov_device gpu`)**: outer products and EMA
+  accumulators stay on MLX GPU as `mx.array`s (eliminating ~286 MB/step of
+  host copies at 25.7M) and transfer to NumPy only on `refresh_eigensystems()`.
+  GPU fp32 outer products carry ~1e-3 relative error vs CPU fp32 but are
+  outcome-neutral at 5M (`1.4391` vs `1.4354` CPU reference on `kfac_s050`
+  seed 0).
+- **Attention `q/k/v` sharing & symmetric `max_out_dim=4096`**: `q/k/v` share a
+  single input-covariance EMA buffer, `eigh` decomposition, and (when `s`
+  matches) `P_a` matrix; `max_out_dim=4096` checks both `in_dim` and `out_dim`
+  so wider MLPs (e.g. `d_ff=2560..4096`) stay symmetrically tracked while
+  large-vocabulary LM heads fall back to Adam.
+
+**Unconfounding learning-rate instability at `d_model=512`:**
+Under Standard Parameterization (no $\mu$P or $1/\sqrt{2L}$ residual scaling),
+doubling width `256 → 512` and depth `6 → 8` lowers AdamW's maximum stable LR:
+- Empirical validation byte entropies on `evaluate_quick`: unigram `3.239`
+  (ppl `25.51`), **bigram `p(y_t | x_t)` `2.483` (ppl `11.97`)**.
+- At unscaled `lr=3e-3`, 25.7M AdamW suffers attention collapse before step 300
+  and sticks at bigram byte entropy (`2.495` at 1500 steps, `2.507` at 3000
+  steps, `2.510` at 4200 steps).
+- A 5-point 1500-step seed-0 AdamW LR sweep (`results/mlx_fsz/scale25m_controls.json`)
+  gives a clean U-curve: `3e-3 → 2.495` (collapsed), `1.5e-3 → 1.832`,
+  `1e-3 → 1.719`, **`6e-4 → 1.654`**, **`3e-4 → 1.647`**.
+
+**25.7M 2-seed results (1500 steps, batch 16×128, `eig_freq=100, cov_freq=1, cov_device=gpu`, `results/mlx_fsz/scale25m_byte.json`):**
+
+| Method | LR | 25.7M Eval CE (mean ± sd) | 25.7M PPL | 5M Eval CE | Clean sec/step |
+|---|---:|---:|---:|---:|---:|
+| `adamw` (unscaled) | `3e-3` | 2.491 ± 0.006 *(collapsed)* | 12.08 | 1.658 ± 0.009 | 0.128 |
+| `adamw` (matched LR) | `1e-3` | 1.719 ± 0.001 | 5.58 | — | 0.130 |
+| `adamw` (LR-tuned) | `6e-4` | 1.655 ± 0.001 | 5.23 | 1.658 ± 0.009 | 0.130 |
+| `input_white_s100` | `1e-3` | 1.485 ± 0.006 | 4.42 | 1.487 ± 0.010 | 0.280 |
+| `kfac_adaptive` (`s_mean≈0.95`) | `1e-3` | 1.408 ± 0.001 | 4.09 | 1.431 ± 0.004 | 0.392 |
+| **`kfac_s050`** | **`1e-3`** | **1.407 ± 0.008** | **4.08** | 1.430 ± 0.008 | 0.400 |
+| `input_white_s100` (unscaled) | `3e-3` | 1.931 ± 0.035 | 6.90 | — | 0.259 |
+| `kfac_adaptive` (unscaled) | `3e-3` | 1.524 ± 0.017 | 4.59 | — | 0.364 |
+
+**Time-matched 25.7M AdamW controls (4500 steps ≈ 603–632 s vs ~588–600 s for 1500 K-FAC steps, seed 0):**
+- Shared `lr=1e-3`: AdamW reaches **1.475** (ppl `4.37`, `632 s`) — `kfac_adaptive`
+  (`1.409`, `587 s`) and `kfac_s050` (`1.412`, `601 s`) win wall-clock by
+  **−0.065 / −0.062 nats**.
+- Independently LR-tuned `lr=6e-4`: AdamW reaches **1.390** (ppl `4.01`, `604 s`)
+  — narrowly edging out `lr=1e-3` `kfac_adaptive` (`1.409`) by **0.020 nats**,
+  closely matching the 5M byte-level wall-clock margin (`0.026` nats).
+
+**Unconfounded scaling takeaways:**
+1. **Step-efficiency persists cleanly at 5× scale**: against LR-tuned AdamW
+   (`1.655`), full K-FAC (`1.407`) improves by **−0.248 nats** (vs −0.228 nats
+   at 5M) and beats its own 5M counterpart (`1.430 → 1.407`) despite `eig_freq=100`
+   amortization and only `0.12` tokens/param (`3.07M` tokens). Its margin over
+   `input_white_s100` also grows modestly (`−0.058 → −0.079` nats).
+2. **High-LR / zero-shot width-transfer stability is a genuine K-FAC strength**:
+   even with Adam-norm grafting, rotating updates away from sharp curvature
+   eigendirections prevents the early attention collapse that reduces unscaled
+   `lr=3e-3` AdamW to a dead-attention bigram model (`1.524` vs `2.491`).
+3. **Byte-level wall-clock parity hinges on LR tuning**: K-FAC wins wall-clock
+   at shared `lr=1e-3` (−0.065 nats), whereas giving AdamW a dedicated LR sweep
+   restores a narrow `0.020`-nat AdamW wall-clock edge (note K-FAC itself was
+   not swept below `1e-3`).

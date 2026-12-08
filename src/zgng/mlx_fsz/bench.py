@@ -42,9 +42,10 @@ def calibration_batch(data, n_batches=4, batch_size=8, seq_len=128):
 def run_optimizer_comparison(cfg):
     data = load_wikitext2()
     rows = []
+    optimizers = cfg.optimizers.split(",") if cfg.optimizers else (
+        "adamw", "input_white_s100", "kfac_s050", "kfac_s100", "kfac_adaptive")
     for seed in range(cfg.seeds):
-        for opt in ("adamw", "input_white_s100", "kfac_s050", "kfac_s100",
-                    "kfac_adaptive"):
+        for opt in optimizers:
             model = make_model(d_model=cfg.d_model, n_heads=cfg.n_heads,
                                n_layers=cfg.n_layers, d_ff=cfg.d_ff, seed=seed)
             kw = dict(steps=cfg.steps, batch_size=cfg.batch_size,
@@ -58,7 +59,9 @@ def run_optimizer_comparison(cfg):
                 input_only = opt == "input_white_s100"
                 sval = 1.0 if opt in ("input_white_s100", "kfac_s100") else 0.5
                 kfac = KFACZetaMLX(model, adaptive=(opt == "kfac_adaptive"),
-                                   s=sval, eig_freq=25, cov_freq=1,
+                                   s=sval, eig_freq=cfg.eig_freq,
+                                   cov_freq=cfg.cov_freq,
+                                   cov_device=cfg.cov_device,
                                    input_only=input_only)
                 hist = train_lm(model, data["train"],
                                 optimizer_name="kfac_zeta", kfac=kfac,
@@ -75,7 +78,7 @@ def run_optimizer_comparison(cfg):
                   f"ppl {rows[-1]['eval_ppl']:.2f} ({rows[-1]['sec_per_step']:.3f}s/step)",
                   flush=True)
     os.makedirs(OUT, exist_ok=True)
-    with open(os.path.join(OUT, "optimizer_comparison.json"), "w") as f:
+    with open(os.path.join(OUT, cfg.out_json), "w") as f:
         json.dump(rows, f, indent=2)
     return rows
 
@@ -154,6 +157,14 @@ def main():
     ap.add_argument("--batch_size", type=int, default=16)
     ap.add_argument("--seq_len", type=int, default=128)
     ap.add_argument("--lr", type=float, default=3e-3)
+    ap.add_argument("--eig_freq", type=int, default=25)
+    ap.add_argument("--cov_freq", type=int, default=1)
+    ap.add_argument("--cov_device", type=str, default="cpu",
+                    choices=["cpu", "gpu"])
+    ap.add_argument("--out_json", type=str, default="optimizer_comparison.json")
+    ap.add_argument("--optimizers", type=str, default=None,
+                    help="comma-separated subset of "
+                         "adamw,input_white_s100,kfac_s050,kfac_s100,kfac_adaptive")
     cfg = ap.parse_args()
     if cfg.mode in ("opt", "all"):
         run_optimizer_comparison(cfg)

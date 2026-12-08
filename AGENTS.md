@@ -23,7 +23,7 @@ Benchmark outputs are intentionally written under `results/` and are gitignored 
 - `mx.vmap(mx.grad(...))` works for exact per-example gradients — the basis of the MLX head-Fisher implementation.
 - `mx.custom_function(...).vjp` is the correct way to capture exact intermediate linear-output cotangents; replacing all linear outputs with injection leaves is not valid because downstream injections sever autodiff paths.
 - MLX `AdamW` defaults to `bias_correction=False` and decays 1D params (LayerNorm/bias); `train.py` uses `_AdamW2D` (`bias_correction=True`, weight decay on `ndim >= 2` only) to match standard transformer AdamW and `apply_directions`.
-- MLX GPU fp32 matmuls can have ~1e-3 relative error for covariance-sized reductions; K-FAC covariance accumulation therefore uses CPU fp32 matmuls.
+- MLX GPU fp32 matmuls can have ~1e-3 relative error for covariance-sized reductions; K-FAC defaults to `cov_device="cpu"` at small scale and supports `cov_device="gpu"` (keeping covariance EMAs GPU-resident until `refresh_eigensystems()`, outcome-neutral in benchmarks) for width scaling.
 - With Adam grafting, fixed absolute K-FAC damping severely over-damps upper transformer layers whose `G` mean eigenvalue is `1e-7..1e-4`; `KFACZetaMLX` defaults to `damping_mode="relative", damping=0.05` and precomputes GPU `P_a, P_g` matrices on each eigensystem refresh.
 - MLX `clip_grad_norm` returns a `(grads, norm)` tuple, unlike PyTorch.
 - `tree_flatten`/`tree_map` live in `mlx.utils`, not `mlx.core`.
@@ -31,3 +31,4 @@ Benchmark outputs are intentionally written under `results/` and are gitignored 
 - Memory measurement: `mx.get_peak_memory()` (`mx.metal.*` deprecated).
 - 227.8M-param model trains fp32 AdamW on this M5/16GB at peak 5.5 GB, ~0.8 s/step (batch 4x256).
 - Optimizer comparison benchmark: `.venv/bin/python -m zgng.mlx_fsz.bench --mode all --steps 1500 --seeds 2` (logs to `results/mlx_fsz_bench.log`).
+- 25.7M scaling benchmark (requires width-scaled `--lr 1e-3`; `--lr 3e-3` collapses 25.7M AdamW to bigram entropy): `.venv/bin/python -m zgng.mlx_fsz.bench --mode opt --steps 1500 --seeds 2 --d_model 512 --n_layers 8 --d_ff 2048 --lr 1e-3 --eig_freq 100 --cov_freq 1 --cov_device gpu --optimizers adamw,input_white_s100,kfac_s050,kfac_adaptive --out_json scale25m_byte.json`.

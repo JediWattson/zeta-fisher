@@ -60,14 +60,14 @@ transformers, with two nuanced positive findings:
 - `docs/research_report.md` — optimizer-phase empirical report
 - `docs/fsz_transformer_report.md` — transformer-phase report incl. MLX
   results, K-FAC ablations, 250M-scale Apple Silicon measurements
-- `tests/` — 65 tests
+- `tests/` — 67 tests
 
 ## Setup and verify
 
 ```bash
 python3.12 -m venv .venv
 .venv/bin/pip install -e '.[dev,mlx]'   # mlx extra is Apple-Silicon-only
-.venv/bin/python -m pytest -q          # 65 passing
+.venv/bin/python -m pytest -q          # 67 passing
 ```
 
 MLX benchmarks (Apple Silicon; downloads WikiText-2 on first run):
@@ -85,10 +85,39 @@ Original PyTorch smoke benchmark:
   --config configs/xor_smoke.json --output results/xor_smoke
 ```
 
+## Width-scaling rung: 5M → 25.7M params (byte-level WikiText-2)
+
+At `d_model=512, n_layers=8, d_ff=2048` (25.7M params, 1500 steps, 2 seeds,
+`eig_freq=100, cov_freq=1, cov_device=gpu`), scaling exposes both a steady
+step-efficiency advantage and strong high-LR collapse resistance once learning
+rate is properly controlled:
+
+| Method | LR | 25.7M Eval CE (mean ± sd) | 5M Eval CE | 25.7M sec/step |
+|---|---:|---:|---:|---:|
+| `adamw` (unscaled LR) | `3e-3` | 2.491 ± 0.006 *(bigram collapse)* | 1.658 ± 0.009 | 0.128 |
+| `adamw` (matched LR) | `1e-3` | 1.719 ± 0.001 | — | 0.130 |
+| `adamw` (5-pt LR-tuned) | `6e-4` | 1.655 ± 0.001 | 1.658 ± 0.009 | 0.130 |
+| `input_white_s100` | `1e-3` | 1.485 ± 0.006 | 1.487 ± 0.010 | 0.280 |
+| `kfac_adaptive` (`s≈0.95`) | `1e-3` | 1.408 ± 0.001 | 1.431 ± 0.004 | 0.392 |
+| **`kfac_s050`** | **`1e-3`** | **1.407 ± 0.008** | 1.430 ± 0.008 | 0.400 |
+
+- **Step-wise scaling**: Against LR-tuned AdamW (`6e-4`), full K-FAC leads by
+  **−0.248 nats** at 25.7M (vs −0.228 nats at 5M) and improves over its own 5M
+  loss (`1.430 → 1.407`) despite `eig_freq=100` amortization and a fixed 3.07M
+  token budget. Its lead over `input_white_s100` widens modestly (`−0.058 → −0.079` nats).
+- **Time-matched wall-clock (~595 s, 4500 AdamW steps vs 1500 K-FAC steps, seed 0)**:
+  at shared `lr=1e-3`, K-FAC (`1.409`) beats time-matched AdamW (`1.475`) by
+  **−0.065 nats**; when AdamW is independently tuned to `lr=6e-4`, 4500-step
+  AdamW (`1.390`) narrowly edges out `lr=1e-3` K-FAC (`1.409`) by `0.020` nats.
+- **High-LR collapse resistance**: at unscaled `lr=3e-3`, 25.7M AdamW suffers
+  attention collapse before step 300 down to exact bigram byte entropy (`2.491`
+  vs empirical bigram `2.483`, unrecovered at 4200 steps `2.510`), whereas full
+  K-FAC stays stable (`1.524`) even with Adam-norm grafting.
+
 ## Scientific caution
 
-Everything here is small-scale (≤ 5M params trained, ≤ 250M measured for
+Everything here is modest-scale (≤ 25.7M params trained, ≤ 250M measured for
 memory/throughput feasibility). Claims are phrased as regime-specific rather
-than general: the same mechanism can win on ill-conditioned byte-level LM
-training, lose on Pre-LN transformer grokking, and self-disable adaptively —
-all three are in the reports. Read `docs/` before extrapolating.
+than general: the same mechanism can win on ill-conditioned byte/word LM
+training, lose on Pre-LN transformer grokking, and depend on LR/overhead ratios
+for wall-clock parity — all are documented in `docs/fsz_transformer_report.md`.
