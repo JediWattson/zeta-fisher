@@ -54,34 +54,36 @@ def forward_with_head_scales(
     x = tok_emb[tokens]
 
     for l, blk in enumerate(params["blocks"]):
-        h1 = mx.fast.rms_norm(x, blk["ln1"].astype(dtype), 1e-6)
-        q = (h1 @ blk["q"].astype(dtype).T).reshape(B, T, n_h, d_h)
-        k = (h1 @ blk["k"].astype(dtype).T).reshape(B, T, n_h, d_h)
-        v = (h1 @ blk["v"].astype(dtype).T).reshape(B, T, n_h, d_h)
+        n_h_l = int(blk["q"].shape[0]) // d_h
+        if n_h_l > 0:
+            h1 = mx.fast.rms_norm(x, blk["ln1"].astype(dtype), 1e-6)
+            q = (h1 @ blk["q"].astype(dtype).T).reshape(B, T, n_h_l, d_h)
+            k = (h1 @ blk["k"].astype(dtype).T).reshape(B, T, n_h_l, d_h)
+            v = (h1 @ blk["v"].astype(dtype).T).reshape(B, T, n_h_l, d_h)
 
-        if cfg.qk_norm:
-            q = mx.fast.rms_norm(q, blk["q_norm"].astype(dtype), 1e-6)
-            k = mx.fast.rms_norm(k, blk["k_norm"].astype(dtype), 1e-6)
+            if cfg.qk_norm:
+                q = mx.fast.rms_norm(q, blk["q_norm"].astype(dtype), 1e-6)
+                k = mx.fast.rms_norm(k, blk["k_norm"].astype(dtype), 1e-6)
 
-        q = mx.fast.rope(
-            q.transpose(0, 2, 1, 3), dims=d_h, traditional=True, base=cfg.rope_theta, scale=1.0, offset=0
-        )
-        k = mx.fast.rope(
-            k.transpose(0, 2, 1, 3), dims=d_h, traditional=True, base=cfg.rope_theta, scale=1.0, offset=0
-        )
-        v = v.transpose(0, 2, 1, 3)
+            q = mx.fast.rope(
+                q.transpose(0, 2, 1, 3), dims=d_h, traditional=True, base=cfg.rope_theta, scale=1.0, offset=0
+            )
+            k = mx.fast.rope(
+                k.transpose(0, 2, 1, 3), dims=d_h, traditional=True, base=cfg.rope_theta, scale=1.0, offset=0
+            )
+            v = v.transpose(0, 2, 1, 3)
 
-        attn = mx.fast.scaled_dot_product_attention(q, k, v, scale=scale, mask="causal")
-        # attn: (B, n_h, T, d_h)
-        if head_scales is not None:
-            if head_scales.ndim == 2:
-                hs = head_scales[l].astype(dtype)[None, :, None, None]
-            else:
-                hs = head_scales[:, l, :].astype(dtype)[:, :, None, None]
-            attn = attn * hs
+            attn = mx.fast.scaled_dot_product_attention(q, k, v, scale=scale, mask="causal")
+            # attn: (B, n_h_l, T, d_h)
+            if head_scales is not None:
+                if head_scales.ndim == 2:
+                    hs = head_scales[l].astype(dtype)[None, :, None, None]
+                else:
+                    hs = head_scales[:, l, :].astype(dtype)[:, :, None, None]
+                attn = attn * hs
 
-        merged = attn.transpose(0, 2, 1, 3).reshape(B, T, cfg.d_model)
-        x = x + (merged @ blk["o"].astype(dtype).T)
+            merged = attn.transpose(0, 2, 1, 3).reshape(B, T, n_h_l * d_h)
+            x = x + (merged @ blk["o"].astype(dtype).T)
 
         h2 = mx.fast.rms_norm(x, blk["ln2"].astype(dtype), 1e-6)
         mlp_h = nn.gelu_approx(h2 @ blk["fc1"].astype(dtype).T)
@@ -209,28 +211,74 @@ def fold_head_scales_into_params(
     params: dict[str, Any],
     cfg: ModelConfig,
     scales: np.ndarray,
+    *,
+    physical_slice: bool = True,
 ) -> dict[str, Any]:
-    """Fold ``(L, H)`` head scales permanently into ``o`` columns (and zero pruned ``q/k/v`` rows)."""
+    """Fold ``(L, H)`` head scales into ``o`` and physically slice out zeroed heads."""
     L, H, d_h = cfg.n_layers, cfg.n_heads, cfg.d_head
     sc = scales.reshape(L, H).astype(np.float32)
     new_blocks = []
     for l, blk in enumerate(params["blocks"]):
         nb = dict(blk)
-        # Expand (H,) -> (H * d_h,)
-        col_scale = np.repeat(sc[l], d_h)
-        keep_mask = np.repeat((sc[l] > 0.0).astype(np.float32), d_h)
-        col_mx = mx.array(col_scale, dtype=mx.float32)
-        keep_mx = mx.array(keep_mask, dtype=mx.float32)
-        # o has shape (d_model, d_model); forward does merged @ o.T -> scale columns of o!
-        nb["o"] = blk["o"] * col_mx[None, :]
-        # Zero out rows of q, k, v for hard-pruned heads.
-        nb["q"] = blk["q"] * keep_mx[:, None]
-        nb["k"] = blk["k"] * keep_mx[:, None]
-        nb["v"] = blk["v"] * keep_mx[:, None]
+        if physical_slice:
+            alive_heads = [h for h in range(H) if sc[l, h] > 0.0]
+            keep_dims = np.concatenate(
+                [np.arange(h * d_h, (h + 1) * d_h, dtype=np.int32) for h in alive_heads]
+            ) if alive_heads else np.zeros((0,), dtype=np.int32)
+            col_scale = np.repeat(sc[l, alive_heads], d_h).astype(np.float32) if alive_heads else np.zeros((0,), dtype=np.float32)
+            idx_mx = mx.array(keep_dims, dtype=mx.int32)
+            col_mx = mx.array(col_scale, dtype=mx.float32)
+            # Physically remove pruned head rows from q, k, v and columns from o!
+            nb["q"] = mx.take(blk["q"], idx_mx, axis=0)
+            nb["k"] = mx.take(blk["k"], idx_mx, axis=0)
+            nb["v"] = mx.take(blk["v"], idx_mx, axis=0)
+            nb["o"] = mx.take(blk["o"], idx_mx, axis=1) * col_mx[None, :]
+        else:
+            col_scale = np.repeat(sc[l], d_h)
+            keep_mask = np.repeat((sc[l] > 0.0).astype(np.float32), d_h)
+            col_mx = mx.array(col_scale, dtype=mx.float32)
+            keep_mx = mx.array(keep_mask, dtype=mx.float32)
+            nb["o"] = blk["o"] * col_mx[None, :]
+            nb["q"] = blk["q"] * keep_mx[:, None]
+            nb["k"] = blk["k"] * keep_mx[:, None]
+            nb["v"] = blk["v"] * keep_mx[:, None]
         new_blocks.append(nb)
     out = {"tok_emb": params["tok_emb"], "ln_f": params["ln_f"], "blocks": new_blocks}
     mx.eval(out)
     return out
+
+
+def slice_zeroed_checkpoint(src_path: str, dst_path: str, preset: str = "gpt124m") -> tuple[int, int, list[int]]:
+    """Physically slice zeroed-out attention heads from an already-folded checkpoint."""
+    cfg = PRESETS[preset]
+    d_h = cfg.d_head
+    with np.load(src_path) as data:
+        out: dict[str, np.ndarray] = {}
+        orig_params = sum(int(data[k].size) for k in data.files)
+        for k in data.files:
+            if not k.startswith("params.blocks."):
+                out[k] = data[k]
+        alive_per_layer: list[int] = []
+        for l in range(cfg.n_layers):
+            q = data[f"params.blocks.{l}.q"]
+            k = data[f"params.blocks.{l}.k"]
+            v = data[f"params.blocks.{l}.v"]
+            o = data[f"params.blocks.{l}.o"]
+            n_h = q.shape[0] // d_h
+            alive = [h for h in range(n_h) if np.any(o[:, h * d_h : (h + 1) * d_h] != 0)]
+            alive_per_layer.append(len(alive))
+            keep = np.concatenate([np.arange(h * d_h, (h + 1) * d_h) for h in alive]) if alive else np.zeros((0,), dtype=np.int64)
+            out[f"params.blocks.{l}.q"] = q[keep, :]
+            out[f"params.blocks.{l}.k"] = k[keep, :]
+            out[f"params.blocks.{l}.v"] = v[keep, :]
+            out[f"params.blocks.{l}.o"] = o[:, keep]
+            for extra in ("ln1", "ln2", "fc1", "fc2", "q_norm", "k_norm"):
+                ek = f"params.blocks.{l}.{extra}"
+                if ek in data.files:
+                    out[ek] = data[ek]
+    sliced_params = sum(int(v.size) for v in out.values())
+    np.savez(dst_path, **out)
+    return orig_params, sliced_params, alive_per_layer
 
 
 def build_cal_and_eval_sft(

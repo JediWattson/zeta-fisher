@@ -57,11 +57,15 @@ class MLXCausalLM:
             self.tok_emb = _get("tok_emb")
             self.ln_f = _get("ln_f")
             self.blocks: list[dict[str, mx.array]] = []
+            self.layer_heads: list[int] = []
             for i in range(self.cfg.n_layers):
+                q_t = _get(f"blocks.{i}.q").T  # (d_model, n_h_i * d_head)
+                n_h_i = int(q_t.shape[1]) // self.cfg.d_head
+                self.layer_heads.append(n_h_i)
                 blk: dict[str, mx.array] = {
                     "ln1": _get(f"blocks.{i}.ln1"),
                     "ln2": _get(f"blocks.{i}.ln2"),
-                    "q": _get(f"blocks.{i}.q").T,
+                    "q": q_t,
                     "k": _get(f"blocks.{i}.k").T,
                     "v": _get(f"blocks.{i}.v").T,
                     "o": _get(f"blocks.{i}.o").T,
@@ -80,47 +84,56 @@ class MLXCausalLM:
     def _forward_step(
         self,
         tokens: mx.array,
-        cache: list[tuple[mx.array, mx.array]] | None,
-    ) -> tuple[mx.array, list[tuple[mx.array, mx.array]]]:
+        cache: list[tuple[mx.array, mx.array] | None] | None,
+    ) -> tuple[mx.array, list[tuple[mx.array, mx.array] | None]]:
         """Run forward pass on ``tokens`` ``(1, T)`` with optional KV cache."""
         B, T = tokens.shape
-        offset = cache[0][0].shape[2] if cache is not None else 0
+        offset = 0
+        if cache is not None:
+            for entry in cache:
+                if entry is not None:
+                    offset = entry[0].shape[2]
+                    break
         x = self.tok_emb[tokens]  # (B, T, D)
-        new_cache: list[tuple[mx.array, mx.array]] = []
-        n_h, d_h = self.cfg.n_heads, self.cfg.d_head
+        new_cache: list[tuple[mx.array, mx.array] | None] = []
+        d_h = self.cfg.d_head
 
         for i, blk in enumerate(self.blocks):
-            h1 = _rms_norm(x, blk["ln1"])
-            q = (h1 @ blk["q"]).reshape(B, T, n_h, d_h)
-            k = (h1 @ blk["k"]).reshape(B, T, n_h, d_h)
-            v = (h1 @ blk["v"]).reshape(B, T, n_h, d_h)
+            n_h = self.layer_heads[i]
+            if n_h > 0:
+                h1 = _rms_norm(x, blk["ln1"])
+                q = (h1 @ blk["q"]).reshape(B, T, n_h, d_h)
+                k = (h1 @ blk["k"]).reshape(B, T, n_h, d_h)
+                v = (h1 @ blk["v"]).reshape(B, T, n_h, d_h)
 
-            if self.cfg.qk_norm:
-                q = _rms_norm(q, blk["q_norm"])
-                k = _rms_norm(k, blk["k_norm"])
+                if self.cfg.qk_norm:
+                    q = _rms_norm(q, blk["q_norm"])
+                    k = _rms_norm(k, blk["k_norm"])
 
-            # (B, n_heads, T, d_head) for fused RoPE + SDPA
-            q = q.transpose(0, 2, 1, 3)
-            k = k.transpose(0, 2, 1, 3)
-            v = v.transpose(0, 2, 1, 3)
+                # (B, n_heads, T, d_head) for fused RoPE + SDPA
+                q = q.transpose(0, 2, 1, 3)
+                k = k.transpose(0, 2, 1, 3)
+                v = v.transpose(0, 2, 1, 3)
 
-            q = mx.fast.rope(
-                q, dims=d_h, traditional=True, base=self.cfg.rope_theta, scale=1.0, offset=offset
-            )
-            k = mx.fast.rope(
-                k, dims=d_h, traditional=True, base=self.cfg.rope_theta, scale=1.0, offset=offset
-            )
+                q = mx.fast.rope(
+                    q, dims=d_h, traditional=True, base=self.cfg.rope_theta, scale=1.0, offset=offset
+                )
+                k = mx.fast.rope(
+                    k, dims=d_h, traditional=True, base=self.cfg.rope_theta, scale=1.0, offset=offset
+                )
 
-            if cache is not None:
-                prev_k, prev_v = cache[i]
-                k = mx.concatenate([prev_k, k], axis=2)
-                v = mx.concatenate([prev_v, v], axis=2)
-            new_cache.append((k, v))
+                if cache is not None and cache[i] is not None:
+                    prev_k, prev_v = cache[i]
+                    k = mx.concatenate([prev_k, k], axis=2)
+                    v = mx.concatenate([prev_v, v], axis=2)
+                new_cache.append((k, v))
 
-            mask = "causal" if T > 1 else None
-            attn = mx.fast.scaled_dot_product_attention(q, k, v, scale=self.scale, mask=mask)
-            merged = attn.transpose(0, 2, 1, 3).reshape(B, T, self.cfg.d_model)
-            x = x + (merged @ blk["o"])
+                mask = "causal" if T > 1 else None
+                attn = mx.fast.scaled_dot_product_attention(q, k, v, scale=self.scale, mask=mask)
+                merged = attn.transpose(0, 2, 1, 3).reshape(B, T, n_h * d_h)
+                x = x + (merged @ blk["o"])
+            else:
+                new_cache.append(None)
 
             h2 = _rms_norm(x, blk["ln2"])
             mlp_h = nn.gelu_approx(h2 @ blk["fc1"])
@@ -135,25 +148,27 @@ class MLXCausalLM:
         tokens = mx.array(tokens_np, dtype=mx.int32)
         B, T = tokens.shape
         x = self.tok_emb[tokens]
-        n_h, d_h = self.cfg.n_heads, self.cfg.d_head
-        for blk in self.blocks:
-            h1 = _rms_norm(x, blk["ln1"])
-            q = (h1 @ blk["q"]).reshape(B, T, n_h, d_h)
-            k = (h1 @ blk["k"]).reshape(B, T, n_h, d_h)
-            v = (h1 @ blk["v"]).reshape(B, T, n_h, d_h)
-            if self.cfg.qk_norm:
-                q = _rms_norm(q, blk["q_norm"])
-                k = _rms_norm(k, blk["k_norm"])
-            q = mx.fast.rope(
-                q.transpose(0, 2, 1, 3), dims=d_h, traditional=True, base=self.cfg.rope_theta, scale=1.0, offset=0
-            )
-            k = mx.fast.rope(
-                k.transpose(0, 2, 1, 3), dims=d_h, traditional=True, base=self.cfg.rope_theta, scale=1.0, offset=0
-            )
-            v = v.transpose(0, 2, 1, 3)
-            attn = mx.fast.scaled_dot_product_attention(q, k, v, scale=self.scale, mask="causal")
-            merged = attn.transpose(0, 2, 1, 3).reshape(B, T, self.cfg.d_model)
-            x = x + (merged @ blk["o"])
+        d_h = self.cfg.d_head
+        for i, blk in enumerate(self.blocks):
+            n_h = self.layer_heads[i]
+            if n_h > 0:
+                h1 = _rms_norm(x, blk["ln1"])
+                q = (h1 @ blk["q"]).reshape(B, T, n_h, d_h)
+                k = (h1 @ blk["k"]).reshape(B, T, n_h, d_h)
+                v = (h1 @ blk["v"]).reshape(B, T, n_h, d_h)
+                if self.cfg.qk_norm:
+                    q = _rms_norm(q, blk["q_norm"])
+                    k = _rms_norm(k, blk["k_norm"])
+                q = mx.fast.rope(
+                    q.transpose(0, 2, 1, 3), dims=d_h, traditional=True, base=self.cfg.rope_theta, scale=1.0, offset=0
+                )
+                k = mx.fast.rope(
+                    k.transpose(0, 2, 1, 3), dims=d_h, traditional=True, base=self.cfg.rope_theta, scale=1.0, offset=0
+                )
+                v = v.transpose(0, 2, 1, 3)
+                attn = mx.fast.scaled_dot_product_attention(q, k, v, scale=self.scale, mask="causal")
+                merged = attn.transpose(0, 2, 1, 3).reshape(B, T, n_h * d_h)
+                x = x + (merged @ blk["o"])
             h2 = _rms_norm(x, blk["ln2"])
             x = x + (nn.gelu_approx(h2 @ blk["fc1"]) @ blk["fc2"])
         logits = (_rms_norm(x, self.ln_f) @ self.tok_emb.T).astype(mx.float32)
