@@ -24,6 +24,7 @@ from textual.widgets import Footer, Input, Static
 from .infer_mlx import MLXCausalLM, SamplingConfig
 
 DEFAULT_WEIGHTS = "results/gpt124m_kfac/gpt124m_kfac_weights_fp16.npz"
+DEFAULT_SFT_WEIGHTS = "results/gpt124m_kfac/gpt124m_kfac_sft_fp16.npz"
 
 QA_PREFIX = (
     "Q: What causes ocean tides on Earth?\n"
@@ -35,7 +36,7 @@ QA_PREFIX = (
     "Q: "
 )
 
-PRESET_PROMPTS = [
+BASE_PRESETS = [
     "The history of science shows that",
     "In physics, general relativity explains gravity as",
     "During the Industrial Revolution, steam engines transformed",
@@ -44,22 +45,31 @@ PRESET_PROMPTS = [
     "The ancient library of Alexandria was famous for",
 ]
 
+CHAT_PRESETS = [
+    "Hi there! Who are you?",
+    "What causes ocean tides on Earth?",
+    "Give me three practical tips for learning to code.",
+    "Why do plants appear green?",
+    "Can you recommend a few fun weekend hobbies?",
+    "Explain how a neural network learns in simple terms.",
+]
+
 HELP_TEXT = (
     "Commands:\n"
-    "  /temp <f>     Set sampling temperature (0 = greedy, default 0.75)\n"
-    "  /topk <n>     Set top-k filter (0 = off, default 40)\n"
-    "  /topp <f>     Set nucleus top-p (default 0.92)\n"
-    "  /rep <f>      Set repetition penalty (1.0 = off, default 1.12)\n"
-    "  /max <n>      Set max new tokens per turn (default 160)\n"
-    "  /seed <n|off> Set RNG seed for reproducible output\n"
-    "  /mode base|qa Switch between base completion and few-shot Q&A\n"
-    "  /continue     Continue generating from the previous output (Ctrl+G)\n"
-    "  /preset       Load a showcase prompt into the input box (Ctrl+P)\n"
-    "  /clear        Clear the transcript (Ctrl+L)\n"
-    "  /help         Show this help\n"
-    "  /quit         Exit (Ctrl+Q)\n"
+    "  /temp <f>          Set sampling temperature (0 = greedy, default 0.70)\n"
+    "  /topk <n>          Set top-k filter (0 = off, default 40)\n"
+    "  /topp <f>          Set nucleus top-p (default 0.90)\n"
+    "  /rep <f>           Set repetition penalty (1.0 = off, default 1.12)\n"
+    "  /max <n>           Set max new tokens per turn (default 160)\n"
+    "  /seed <n|off>      Set RNG seed for reproducible output\n"
+    "  /mode chat|base|qa Switch between multi-turn CHAT, BASE completion, and few-shot Q&A\n"
+    "  /continue          Continue generating from the previous output (Ctrl+G)\n"
+    "  /preset            Load a showcase prompt into the input box (Ctrl+P)\n"
+    "  /clear             Clear the transcript and chat history (Ctrl+L)\n"
+    "  /help              Show this help\n"
+    "  /quit              Exit (Ctrl+Q)\n"
     "\n"
-    "Shortcuts: Enter=Send  Esc=Stop generation  Up/Down=Prompt history"
+    "Shortcuts: Enter=Send  Esc=Stop generation  Ctrl+T=Mode  Up/Down=Prompt history"
 )
 
 
@@ -102,7 +112,13 @@ class GenerationCard(Static):
 
     def render_card(self) -> Text:
         t = Text()
-        if self.mode == "qa":
+        if self.mode == "chat":
+            t.append("You          ", style="bold #58a6ff")
+            t.append(self.prompt, style="bold #e6edf3")
+            t.append("\n")
+            t.append("Zeta-Fisher  ", style="bold #3fb950")
+            t.append(self.completion.lstrip(), style="#e6edf3")
+        elif self.mode == "qa":
             t.append("Q  ", style="bold #58a6ff")
             t.append(self.prompt, style="bold #e6edf3")
             t.append("\n")
@@ -202,14 +218,22 @@ class ZetaFisherTUI(App):
         Binding("ctrl+q", "quit", "Quit", show=True, priority=True),
     ]
 
-    def __init__(self, weights_path: str, preset: str = "gpt124m", dtype: str = "float16"):
+    def __init__(
+        self,
+        weights_path: str,
+        preset: str = "gpt124m",
+        dtype: str = "float16",
+        default_mode: str | None = None,
+    ):
         super().__init__()
         self.weights_path = weights_path
         self.preset = preset
         self.dtype_name = dtype
+        self.is_sft = "sft" in os.path.basename(weights_path).lower()
         self.lm: MLXCausalLM | None = None
-        self.sampling = SamplingConfig()
-        self.mode = "base"
+        self.sampling = SamplingConfig(temperature=0.65 if self.is_sft else 0.75, top_p=0.90)
+        self.mode = default_mode or ("chat" if self.is_sft else "base")
+        self.chat_history: list[tuple[str, str]] = []
         self.preset_idx = 0
         self.last_full_text = ""
         self.generating = False
@@ -237,8 +261,9 @@ class ZetaFisherTUI(App):
     def _render_header(self) -> None:
         t = Text()
         t.append("ZETA-FISHER", style="bold #58a6ff")
-        t.append(f"  //  {self.preset}", style="bold #e6edf3")
-        t.append("  |  K-FAC s=0.50  |  2.5B FineWeb-Edu  |  eval 3.075 (ppl 21.65)", style="#8b949e")
+        tag = f"{self.preset}-sft" if self.is_sft else self.preset
+        t.append(f"  //  {tag}", style="bold #e6edf3")
+        t.append("  |  K-FAC s=0.50  |  2.5B FineWeb-Edu  |  eval 3.075", style="#8b949e")
         t.append(f"  |  MLX Metal {self.dtype_name}", style="bold #3fb950")
         self.query_one("#title-bar", Static).update(t)
 
@@ -281,10 +306,15 @@ class ZetaFisherTUI(App):
 
     def _on_model_ready(self) -> None:
         self._render_telemetry("READY")
+        mode_desc = (
+            "CHAT mode remembers your conversation (Ctrl+L resets history)."
+            if self.mode == "chat"
+            else "BASE mode completes any opening sentence or paragraph directly."
+        )
         self._add_system_msg(
             f"Loaded {self.weights_path} on Apple Silicon MLX Metal ({self.dtype_name}).\n"
-            "BASE mode completes any opening sentence or paragraph directly. Press Ctrl+T for few-shot Q&A, "
-            "Ctrl+P to cycle sample prompts, Ctrl+G to continue the last output, or type /help."
+            f"{mode_desc} Press Ctrl+T to switch CHAT/BASE/Q&A, "
+            "Ctrl+P to cycle sample prompts, or type /help."
         )
 
     def on_input_submitted(self, event: Input.Submitted) -> None:
@@ -343,10 +373,11 @@ class ZetaFisherTUI(App):
                 self.sampling.seed = None if arg.lower() in ("none", "off", "random") else int(arg)
                 self._render_telemetry("READY" if not self.generating else "STREAMING")
             elif cmd == "/mode":
-                if arg in ("base", "qa"):
+                if arg in ("chat", "base", "qa"):
                     self.mode = arg
                 else:
-                    self.mode = "qa" if self.mode == "base" else "base"
+                    order = ("chat", "base", "qa")
+                    self.mode = order[(order.index(self.mode) + 1) % len(order)]
                 self._render_telemetry("READY" if not self.generating else "STREAMING")
                 self._add_system_msg(f"Switched mode to {self.mode.upper()}.")
             else:
@@ -359,13 +390,15 @@ class ZetaFisherTUI(App):
             self.stop_event.set()
 
     def action_toggle_mode(self) -> None:
-        self.mode = "qa" if self.mode == "base" else "base"
+        order = ("chat", "base", "qa")
+        self.mode = order[(order.index(self.mode) + 1) % len(order)]
         self._render_telemetry("READY" if not self.generating else "STREAMING")
         self._add_system_msg(f"Switched mode to {self.mode.upper()}.")
 
     def action_next_preset(self) -> None:
         inp = self.query_one("#prompt-input", PromptInput)
-        inp.value = PRESET_PROMPTS[self.preset_idx % len(PRESET_PROMPTS)]
+        pool = CHAT_PRESETS if self.mode in ("chat", "qa") else BASE_PRESETS
+        inp.value = pool[self.preset_idx % len(pool)]
         inp.cursor_position = len(inp.value)
         inp.focus()
         self.preset_idx += 1
@@ -375,6 +408,7 @@ class ZetaFisherTUI(App):
             self.stop_event.set()
         scroll = self.query_one("#transcript", VerticalScroll)
         scroll.remove_children()
+        self.chat_history.clear()
         self.last_full_text = ""
         self.last_ctx = 0
         self._render_telemetry("READY")
@@ -387,6 +421,18 @@ class ZetaFisherTUI(App):
             return
         self._start_generation(self.last_full_text, is_continuation=True)
 
+    def _build_chat_prompt(self, user_msg: str) -> str:
+        assert self.lm is not None
+        turns = list(self.chat_history)
+        budget = max(self.max_ctx - self.sampling.max_new_tokens - 16, 128)
+        while True:
+            chunks = [f"User: {u}\nAssistant: {a}" for u, a in turns]
+            chunks.append(f"User: {user_msg}\nAssistant:")
+            candidate = "\n".join(chunks)
+            if len(self.lm.enc.encode_ordinary(candidate)) <= budget or not turns:
+                return candidate
+            turns.pop(0)
+
     def _start_generation(self, prompt: str, *, is_continuation: bool) -> None:
         self.generating = True
         self.stop_event.clear()
@@ -396,7 +442,10 @@ class ZetaFisherTUI(App):
         scroll.mount(card)
         scroll.scroll_end(animate=False)
 
-        if self.mode == "qa" and not is_continuation:
+        if self.mode == "chat" and not is_continuation:
+            model_prompt = self._build_chat_prompt(prompt)
+            stop_strings = ("\nUser:", "\n\nUser:")
+        elif self.mode == "qa" and not is_continuation:
             model_prompt = f"{QA_PREFIX}{prompt}\nA:"
             stop_strings = ("\nQ:", "\n\nQ:")
         else:
@@ -430,6 +479,8 @@ class ZetaFisherTUI(App):
         except Exception as exc:
             self.call_from_thread(self._add_system_msg, f"Generation error: {exc}")
         finally:
+            if self.mode == "chat" and not card.is_continuation and gen_acc.strip():
+                self.chat_history.append((display_prompt, gen_acc.strip()))
             self.last_full_text = (display_prompt + gen_acc) if self.mode == "base" else gen_acc.strip()
             self.generating = False
             self.call_from_thread(card.finish, stopped)
@@ -468,17 +519,26 @@ def _run_once(args: argparse.Namespace) -> None:
 
 def main() -> None:
     ap = argparse.ArgumentParser(description="Interactive MLX Metal TUI for trained jax_fsz LLMs")
-    ap.add_argument("--weights", default=DEFAULT_WEIGHTS, help="Path to *_weights_fp16.npz or ckpt_step_*.npz")
+    ap.add_argument("--weights", default=None, help="Path to *_weights_fp16.npz or ckpt_step_*.npz")
+    ap.add_argument("--base", action="store_true", help="Load the pretrained base weights instead of SFT")
     ap.add_argument("--preset", default="gpt124m", help="Model preset name")
     ap.add_argument("--dtype", default="float16", choices=["float16", "float32"])
+    ap.add_argument("--mode", default=None, choices=["chat", "base", "qa"])
     ap.add_argument("--once", default=None, help="Run a single non-interactive streaming prompt in stdout")
     ap.add_argument("--max_tokens", type=int, default=160)
-    ap.add_argument("--temp", type=float, default=0.75)
+    ap.add_argument("--temp", type=float, default=0.70)
     ap.add_argument("--top_k", type=int, default=40)
-    ap.add_argument("--top_p", type=float, default=0.92)
+    ap.add_argument("--top_p", type=float, default=0.90)
     ap.add_argument("--rep_penalty", type=float, default=1.12)
     ap.add_argument("--seed", type=int, default=None)
     args = ap.parse_args()
+
+    if args.weights is None:
+        args.weights = (
+            DEFAULT_SFT_WEIGHTS
+            if (not args.base and os.path.exists(DEFAULT_SFT_WEIGHTS))
+            else DEFAULT_WEIGHTS
+        )
 
     if not os.path.exists(args.weights):
         raise SystemExit(f"Weights file not found: {args.weights}")
@@ -487,7 +547,7 @@ def main() -> None:
         _run_once(args)
         return
 
-    app = ZetaFisherTUI(args.weights, preset=args.preset, dtype=args.dtype)
+    app = ZetaFisherTUI(args.weights, preset=args.preset, dtype=args.dtype, default_mode=args.mode)
     app.run()
 
 
