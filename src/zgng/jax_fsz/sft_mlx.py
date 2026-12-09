@@ -693,7 +693,7 @@ def run_sft(
             m_hat = m_new / bc1
             v_hat = v_new / bc2
             adam_upd = m_hat / (mx.sqrt(v_hat) + eps)
-            upd = kfac.precondition_graft(k, g_c, adam_upd) if kfac is not None else adam_upd
+            upd = kfac.precondition_graft(k, m_hat, adam_upd) if kfac is not None else adam_upd
             if p.ndim >= 2 and weight_decay > 0.0:
                 p_new = p * (1.0 - cur_lr * weight_decay) - cur_lr * upd
             else:
