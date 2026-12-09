@@ -82,6 +82,9 @@ def train_lm(model, train_data, *, steps, batch_size, seq_len, lr=3e-3,
         if use_kfac:
             mx.eval(loss, grads)  # realize capture arrays
             kfac.process_step(cap, step)
+            # Covariance EMAs are concrete after process_step; release the
+            # large per-step capture tensors before preconditioning.
+            cap.clear()
             grads = kfac.precondition(model, grads, cur_lr, step)
             apply_directions(model, grads, cur_lr, weight_decay)
             mx.eval(model.parameters(), kfac.adam_m, kfac.adam_v)

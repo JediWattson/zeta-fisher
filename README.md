@@ -87,6 +87,58 @@ Original PyTorch smoke benchmark:
 
 ## Width-scaling rung: 5M → 25.7M params (byte-level WikiText-2)
 
+## JAX/TPU port: 124M-param K-FAC pretraining on Cloud TPU v5e (`src/zgng/jax_fsz/`)
+
+Pure-JAX/functional port of the K-FAC stack designed for Cloud TPU v5e multi-chip
+training (also runs on CPU/GPU):
+
+- `model.py` — decoder-only CausalLM (pre-RMSNorm, RoPE, QK-Norm, bias-free, tied
+  embeddings, fused causal attention, bf16 compute with fp32 master weights).
+  Exact K-FAC covariances are captured inside one forward+backward with zero
+  extra passes: input covariances `A` (shared across q/k/v per block) in fp32
+  during forward, and exact cotangent covariances `G` in fp32 inside
+  `@jax.custom_vjp` backward, returned via a zero `dummy_g` pytree.
+- `kfac.py` — relative damping (`damping=0.05`), `s=0.5` or adaptive tempering,
+  Adam grafting + 2D-only decoupled weight decay, shared q/k/v `A` factor, and
+  eigendecomposition refresh either sharded across all TPU chips
+  (`eig_device="device"`, batched trace-normalized fp32 `jnp.linalg.eigh`) or in
+  parallel on host CPUs (`scipy.linalg.eigh` fp64).
+- `data.py` — streaming GPT-2 BPE (`tiktoken`) → uint16 memmap shards for
+  TinyStories / FineWeb-Edu / WikiText-2, with overwrite protection, atomic
+  writes, and Rust multi-threaded encoding (~4.8M tok/s on a TPU VM).
+- `train.py` — GSPMD data-parallel training loop (same code for 1 CPU or 4–8 TPU
+  chips), gradient accumulation with 1-microbatch covariance capture, periodic
+  eval + text sampling, rolling checkpoints mirrored to GCS, `--resume`.
+- `scripts/tpu_launch.sh` — end-to-end TPU v5e provisioning/setup/train/delete helper.
+
+### Measured Cloud TPU v5e-4 (`v5litepod-4`, Spot ~$1.51/hr) numbers
+
+`gpt124m` (123.59M params, `d_model=768, L=12, H=12, d_ff=3072, seq=1024`, 50,304
+BPE vocab) with `kfac_s050` at `batch=32×4×1024` (131k tokens/step):
+
+- steady-state step time **~0.70 s/step (~185k tokens/s)**
+- batched sharded fp32 `eigh` refresh of all 120 covariance matrices (incl. 24
+  `3072×3072` MLP factors): **~12–13 s every 100 steps (~2× faster than
+  host-CPU fp32 / ~7× faster than fp64)** → ~158k tokens/s amortized
+- **2.5B tokens ≈ 4.4–4.8 h ≈ $7 Spot** on `v5litepod-4` — the first
+  full-scale (124M, multi-billion-token) K-FAC pretraining run in this repo;
+  eval loss reached **3.3366 (ppl 28.12)** at only 786M tokens on FineWeb-Edu.
+
+Setup/verify locally (CPU) with:
+
+```bash
+.venv/bin/pip install -e '.[dev,jax]'
+.venv/bin/python -m pytest -q   # 74 passing
+```
+
+Quick TinyStories Tier-0 run on any machine:
+
+```bash
+.venv/bin/python -m zgng.jax_fsz.data --dataset tinystories --out_dir data/tinystories
+.venv/bin/python -m zgng.jax_fsz.train --preset tiny30m --data_dir data/tinystories \
+  --batch_size 32 --grad_accum 4 --seq_len 512 --steps 7500 --optimizer kfac_s050
+```
+
 At `d_model=512, n_layers=8, d_ff=2048` (25.7M params, 1500 steps, 2 seeds,
 `eig_freq=100, cov_freq=1, cov_device=gpu`), scaling exposes both a steady
 step-efficiency advantage and strong high-LR collapse resistance once learning

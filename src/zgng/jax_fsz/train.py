@@ -1,0 +1,520 @@
+"""Multi-chip JAX/TPU LLM pretraining with K-FAC Spectral-Zeta or AdamW.
+
+Uses modern JAX GSPMD (``Mesh`` + ``NamedSharding``) so the exact same loop
+runs transparently on 1 CPU locally, 4 chips (``v5litepod-4``), or 8 chips
+(``v5litepod-8``):
+- Data batches are sharded along the batch dimension across all devices.
+- Model master weights and optimizer states are replicated in fp32.
+- Forward/backward runs in ``bfloat16`` (configurable).
+- Under gradient accumulation, K-FAC covariances ``A, G`` are captured on 1
+  microbatch per optimizer step (controlled by ``--cov_freq``), keeping
+  covariance overhead small even at ``d_ff=3072``.
+- Eigendecomposition refreshes run in parallel on the host VM's CPUs
+  (``--eig_device cpu``, default) or on-device in trace-normalized fp32
+  (``--eig_device device``).
+- Pure-NumPy checkpointing (``ckpt_step_*.npz`` + ``latest.json``) with
+  optional ``--gcs_dir gs://...`` sync for Spot TPU preemption resilience.
+"""
+
+from __future__ import annotations
+
+import argparse
+from dataclasses import asdict
+import json
+import math
+import os
+import subprocess
+import time
+from typing import Any
+
+import jax
+import jax.numpy as jnp
+from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+import numpy as np
+
+from .data import TokenMemmap
+from .kfac import (
+    AdamWState,
+    KFACConfig,
+    KFACState,
+    apply_adamw_step,
+    apply_kfac_step,
+    init_adamw_state,
+    init_kfac_state,
+    refresh_preconditioners,
+    should_refresh_eigs,
+    update_cov_ema,
+)
+from .model import (
+    PRESETS,
+    ModelConfig,
+    count_params,
+    cross_entropy_loss,
+    forward,
+    generate,
+    init_params,
+    make_dummy_g,
+)
+
+
+def cosine_lr(step: int, *, base_lr: float, warmup: int, total_steps: int, min_lr_ratio: float = 0.1) -> float:
+    if warmup > 0 and step < warmup:
+        return base_lr * (step / warmup)
+    if total_steps <= warmup:
+        return base_lr
+    progress = min(max((step - warmup) / (total_steps - warmup), 0.0), 1.0)
+    cosine = 0.5 * (1.0 + math.cos(math.pi * progress))
+    return base_lr * (min_lr_ratio + (1.0 - min_lr_ratio) * cosine)
+
+
+def clip_grads_global_norm(grads: Any, max_norm: float) -> tuple[Any, jax.Array]:
+    sq_sum = sum(jnp.sum(g.astype(jnp.float32) ** 2) for g in jax.tree.leaves(grads))
+    norm = jnp.sqrt(sq_sum)
+    scale = jnp.minimum(1.0, max_norm / (norm + 1e-6))
+    return jax.tree.map(lambda g: g * scale.astype(g.dtype), grads), norm
+
+
+def _flatten_tree_np(tree: Any, prefix: str = "") -> dict[str, np.ndarray]:
+    out: dict[str, np.ndarray] = {}
+    if isinstance(tree, dict):
+        for k, v in tree.items():
+            out.update(_flatten_tree_np(v, f"{prefix}{k}."))
+    elif isinstance(tree, list):
+        for i, v in enumerate(tree):
+            out.update(_flatten_tree_np(v, f"{prefix}{i}."))
+    elif isinstance(tree, tuple) and hasattr(tree, "_fields"):
+        for f in tree._fields:
+            out.update(_flatten_tree_np(getattr(tree, f), f"{prefix}{f}."))
+    else:
+        out[prefix.rstrip(".")] = np.asarray(jax.device_get(tree))
+    return out
+
+
+def _unflatten_like(template: Any, flat: dict[str, np.ndarray], prefix: str = "") -> Any:
+    if isinstance(template, dict):
+        return {k: _unflatten_like(v, flat, f"{prefix}{k}.") for k, v in template.items()}
+    if isinstance(template, list):
+        return [_unflatten_like(v, flat, f"{prefix}{i}.") for i, v in enumerate(template)]
+    if isinstance(template, tuple) and hasattr(template, "_fields"):
+        vals = [_unflatten_like(getattr(template, f), flat, f"{prefix}{f}.") for f in template._fields]
+        return type(template)(*vals)
+    arr = flat[prefix.rstrip(".")]
+    return jnp.asarray(arr, dtype=template.dtype)
+
+
+def save_checkpoint(
+    out_dir: str,
+    step: int,
+    params: Any,
+    opt_state: Any,
+    meta: dict[str, Any],
+    *,
+    gcs_dir: str | None = None,
+    keep_last: int = 2,
+) -> str:
+    os.makedirs(out_dir, exist_ok=True)
+    ckpt_path = os.path.join(out_dir, f"ckpt_step_{step:07d}.npz")
+    arrays = _flatten_tree_np({"params": params, "opt_state": opt_state})
+    np.savez(ckpt_path, **arrays)
+    meta_out = dict(meta, step=step, ckpt_file=os.path.basename(ckpt_path))
+    latest_path = os.path.join(out_dir, "latest.json")
+    with open(latest_path, "w") as f:
+        json.dump(meta_out, f, indent=2)
+    if gcs_dir:
+        dest = gcs_dir.rstrip("/")
+        subprocess.run(["gsutil", "-q", "cp", ckpt_path, latest_path, f"{dest}/"], check=False)
+    if keep_last > 0:
+        existing = sorted(
+            fn for fn in os.listdir(out_dir) if fn.startswith("ckpt_step_") and fn.endswith(".npz")
+        )
+        for old in existing[:-keep_last]:
+            try:
+                os.remove(os.path.join(out_dir, old))
+            except OSError:
+                pass
+    return ckpt_path
+
+
+def load_checkpoint(
+    out_dir: str,
+    params_template: Any,
+    opt_template: Any,
+) -> tuple[int, Any, Any, dict[str, Any]] | None:
+    latest_path = os.path.join(out_dir, "latest.json")
+    if not os.path.exists(latest_path):
+        return None
+    with open(latest_path) as f:
+        meta = json.load(f)
+    ckpt_path = os.path.join(out_dir, meta["ckpt_file"])
+    data = np.load(ckpt_path)
+    flat = {k: data[k] for k in data.files}
+    restored = _unflatten_like({"params": params_template, "opt_state": opt_template}, flat)
+    return int(meta["step"]), restored["params"], restored["opt_state"], meta
+
+
+def train(
+    model_cfg: ModelConfig,
+    *,
+    train_data: TokenMemmap,
+    val_data: TokenMemmap | None = None,
+    optimizer: str = "kfac_s050",
+    steps: int = 1000,
+    batch_size: int = 32,
+    grad_accum: int = 1,
+    seq_len: int = 512,
+    lr: float = 1e-3,
+    warmup: int = 200,
+    weight_decay: float = 0.1,
+    clip_norm: float = 1.0,
+    seed: int = 0,
+    kfac_cfg: KFACConfig | None = None,
+    out_dir: str = "results/jax_fsz_run",
+    gcs_dir: str | None = None,
+    resume: bool = False,
+    log_every: int = 20,
+    eval_every: int = 250,
+    eval_batches: int = 16,
+    ckpt_every: int = 500,
+    remat: bool = True,
+    sample_prompt: str | None = "Once upon a time",
+) -> dict[str, Any]:
+    devices = jax.devices()
+    n_dev = len(devices)
+    if batch_size % n_dev != 0:
+        raise ValueError(f"batch_size ({batch_size}) must be divisible by n_devices ({n_dev})")
+
+    mesh = Mesh(np.array(devices), ("data",))
+    replicated = NamedSharding(mesh, P())
+    data_sharding = NamedSharding(mesh, P("data", None))
+
+    use_kfac = optimizer != "adamw"
+    if kfac_cfg is None:
+        kfac_cfg = KFACConfig(
+            s=1.0 if optimizer in ("kfac_s100", "input_white_s100") else 0.5,
+            adaptive=(optimizer == "kfac_adaptive"),
+            input_only=(optimizer == "input_white_s100"),
+            weight_decay=weight_decay,
+        )
+
+    key = jax.random.PRNGKey(seed)
+    params = init_params(model_cfg, key)
+    opt_state: KFACState | AdamWState = (
+        init_kfac_state(params, model_cfg, kfac_cfg) if use_kfac else init_adamw_state(params)
+    )
+
+    start_step = 0
+    last_eig_step: int | None = None
+    warmup_refreshed = False
+    if resume:
+        loaded = load_checkpoint(out_dir, params, opt_state)
+        if loaded is not None:
+            start_step, params, opt_state, meta = loaded
+            last_eig_step = meta.get("last_eig_step")
+            warmup_refreshed = bool(meta.get("warmup_refreshed", False))
+            print(f"Resumed from step {start_step}", flush=True)
+
+    params = jax.device_put(params, replicated)
+    opt_state = jax.device_put(opt_state, replicated)
+
+    n_params = count_params(params)
+    tokens_per_step = batch_size * grad_accum * seq_len
+    print(
+        f"JAX devices={n_dev} ({devices[0].platform}) | params={n_params/1e6:.2f}M | "
+        f"opt={optimizer} | batch={batch_size}x{grad_accum}x{seq_len} ({tokens_per_step:,} tok/step) | remat={remat}",
+        flush=True,
+    )
+
+    def _loss_no_cov(p, x, y):
+        logits, _ = forward(p, x, model_cfg, dummy_g=None, capture_a=False, remat=remat)
+        return cross_entropy_loss(logits, y)
+
+    def _loss_with_cov(p, dg, x, y):
+        logits, a_covs = forward(p, x, model_cfg, dummy_g=dg, capture_a=True, remat=remat)
+        return cross_entropy_loss(logits, y), a_covs
+
+    @jax.jit
+    def microbatch_no_cov(p, x, y):
+        return jax.value_and_grad(_loss_no_cov)(p, x, y)
+
+    @jax.jit
+    def microbatch_with_cov_and_ema(p, a_ema, g_ema, a_count, g_count, x, y):
+        dg = make_dummy_g(model_cfg, max_out_dim=kfac_cfg.max_out_dim)
+        (loss, a_covs), (grads, g_covs) = jax.value_and_grad(
+            _loss_with_cov, argnums=(0, 1), has_aux=True
+        )(p, dg, x, y)
+        new_a, new_g, new_ac, new_gc = update_cov_ema(
+            a_ema,
+            g_ema,
+            a_covs,
+            g_covs,
+            a_count,
+            g_count,
+            decay=kfac_cfg.ema_decay,
+            input_only=kfac_cfg.input_only,
+        )
+        return loss, grads, new_a, new_g, new_ac, new_gc
+
+    @jax.jit
+    def apply_opt_step(p, grads, st, lr_arr):
+        if clip_norm is not None and clip_norm > 0.0:
+            grads, gnorm = clip_grads_global_norm(grads, clip_norm)
+        else:
+            gnorm = jnp.asarray(0.0, dtype=jnp.float32)
+        if use_kfac:
+            new_p, new_st = apply_kfac_step(p, grads, st, lr_arr, model_cfg, kfac_cfg)
+        else:
+            new_p, new_st = apply_adamw_step(
+                p, grads, st, lr_arr, betas=kfac_cfg.betas, eps=kfac_cfg.adam_eps, weight_decay=weight_decay
+            )
+        return new_p, new_st, gnorm
+
+    @jax.jit
+    def eval_step(p, x, y):
+        logits, _ = forward(p, x, model_cfg, dummy_g=None, capture_a=False, remat=False)
+        return cross_entropy_loss(logits, y)
+
+    os.makedirs(out_dir, exist_ok=True)
+    log_path = os.path.join(out_dir, "metrics.jsonl")
+    rng = np.random.default_rng(seed + start_step)
+
+    history: dict[str, Any] = {
+        "n_params": n_params,
+        "loss": [],
+        "step": [],
+        "eval_loss": [],
+        "eval_step": [],
+        "tokens_per_sec": None,
+    }
+    last_kfac_stats: dict[str, float] = {}
+    t_start = time.perf_counter()
+    t_window = t_start
+    window_steps = 0
+
+    for step in range(start_step + 1, steps + 1):
+        cur_lr = cosine_lr(step - 1, base_lr=lr, warmup=warmup, total_steps=steps)
+        capture_this_step = use_kfac and (step == 1 or step % kfac_cfg.cov_freq == 0)
+
+        loss_acc = None
+        grad_acc = None
+
+        for micro in range(grad_accum):
+            xb_np, yb_np = train_data.sample_batch(batch_size, seq_len, rng)
+            xb = jax.device_put(xb_np, data_sharding)
+            yb = jax.device_put(yb_np, data_sharding)
+            if capture_this_step and micro == 0:
+                lv, gr, new_a, new_g, new_ac, new_gc = microbatch_with_cov_and_ema(
+                    params, opt_state.a_ema, opt_state.g_ema, opt_state.a_count, opt_state.g_count, xb, yb
+                )
+                opt_state = opt_state._replace(a_ema=new_a, g_ema=new_g, a_count=new_ac, g_count=new_gc)
+            else:
+                lv, gr = microbatch_no_cov(params, xb, yb)
+            if grad_acc is None:
+                loss_acc = lv
+                grad_acc = gr
+            else:
+                loss_acc = loss_acc + lv
+                grad_acc = jax.tree.map(jnp.add, grad_acc, gr)
+
+        if grad_accum > 1:
+            inv_acc = jnp.asarray(1.0 / grad_accum, dtype=jnp.float32)
+            loss_acc = loss_acc * inv_acc
+            grad_acc = jax.tree.map(lambda g: g * inv_acc, grad_acc)
+
+        if use_kfac:
+            a_count_int = int(jax.device_get(opt_state.a_count))
+            do_ref, warmup_refreshed = should_refresh_eigs(
+                step, a_count_int, last_eig_step, warmup_refreshed, cur_lr, kfac_cfg
+            )
+            if do_ref:
+                g_count_int = int(jax.device_get(opt_state.g_count))
+                p_a, p_g, last_kfac_stats = refresh_preconditioners(
+                    opt_state.a_ema,
+                    opt_state.g_ema,
+                    a_count_int,
+                    g_count_int,
+                    model_cfg,
+                    kfac_cfg,
+                    mesh=mesh,
+                )
+                opt_state = opt_state._replace(
+                    p_a=jax.device_put(p_a, replicated),
+                    p_g=jax.device_put(p_g, replicated),
+                )
+                last_eig_step = step
+
+        params, opt_state, gnorm = apply_opt_step(
+            params, grad_acc, opt_state, jnp.asarray(cur_lr, dtype=jnp.float32)
+        )
+        window_steps += 1
+
+        if step % log_every == 0 or step == start_step + 1 or step == steps:
+            lv_f = float(jax.device_get(loss_acc))
+            gn_f = float(jax.device_get(gnorm))
+            now = time.perf_counter()
+            dt = max(now - t_window, 1e-6)
+            tps = (window_steps * tokens_per_step) / dt
+            t_window = now
+            window_steps = 0
+
+            history["loss"].append(lv_f)
+            history["step"].append(step)
+            rec = {
+                "step": step,
+                "tokens": step * tokens_per_step,
+                "loss": lv_f,
+                "gnorm": gn_f,
+                "lr": cur_lr,
+                "tok_per_sec": tps,
+                **last_kfac_stats,
+            }
+            with open(log_path, "a") as f:
+                f.write(json.dumps(rec) + "\n")
+            extra = (
+                f"  s={last_kfac_stats['s_mean']:.2f} ref={last_kfac_stats['refresh_sec']:.2f}s"
+                if last_kfac_stats
+                else ""
+            )
+            print(
+                f"step {step:6d}/{steps}  tok={step*tokens_per_step/1e6:6.1f}M  "
+                f"loss={lv_f:.4f}  gnorm={gn_f:.2f}  lr={cur_lr:.2e}  {tps:,.0f} tok/s{extra}",
+                flush=True,
+            )
+
+        if val_data is not None and (step % eval_every == 0 or step == steps):
+            vals = []
+            for xb_np, yb_np in val_data.eval_batches(batch_size, seq_len, max_batches=eval_batches):
+                xb = jax.device_put(xb_np, data_sharding)
+                yb = jax.device_put(yb_np, data_sharding)
+                vals.append(float(jax.device_get(eval_step(params, xb, yb))))
+            if vals:
+                ev = float(np.mean(vals))
+                history["eval_loss"].append(ev)
+                history["eval_step"].append(step)
+                print(
+                    f"          eval_loss={ev:.4f}  ppl={math.exp(min(ev, 20.0)):.2f}",
+                    flush=True,
+                )
+                with open(log_path, "a") as f:
+                    f.write(json.dumps({"step": step, "eval_loss": ev, "eval_ppl": math.exp(min(ev, 20.0))}) + "\n")
+
+            if sample_prompt and model_cfg.vocab_size >= 50257:
+                try:
+                    import tiktoken
+
+                    enc = tiktoken.get_encoding("gpt2")
+                    prompt_ids = enc.encode_ordinary(sample_prompt)
+                    out_ids = generate(
+                        params, model_cfg, prompt_ids, max_new_tokens=48, temperature=0.8, top_k=40
+                    )
+                    valid_ids = [t for t in out_ids if t < 50257]
+                    print(f"          sample: {enc.decode(valid_ids)!r}", flush=True)
+                except Exception as exc:
+                    print(f"          sample skipped: {exc}", flush=True)
+
+        if ckpt_every > 0 and (step % ckpt_every == 0 or step == steps):
+            meta = {
+                "model_cfg": asdict(model_cfg),
+                "kfac_cfg": asdict(kfac_cfg),
+                "optimizer": optimizer,
+                "last_eig_step": last_eig_step,
+                "warmup_refreshed": warmup_refreshed,
+            }
+            path = save_checkpoint(out_dir, step, params, opt_state, meta, gcs_dir=gcs_dir)
+            print(f"          saved {path}", flush=True)
+
+    total_dt = max(time.perf_counter() - t_start, 1e-6)
+    done_steps = max(steps - start_step, 1)
+    history["tokens_per_sec"] = (done_steps * tokens_per_step) / total_dt
+    return history
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Train a CausalLM with JAX/TPU K-FAC Spectral-Zeta or AdamW")
+    ap.add_argument("--preset", default="gpt124m", choices=list(PRESETS.keys()))
+    ap.add_argument("--data_dir", required=True, help="Directory containing train.bin (and optional val.bin)")
+    ap.add_argument("--out_dir", default="results/jax_fsz_run")
+    ap.add_argument("--gcs_dir", default=None, help="Optional gs://bucket/path to mirror checkpoints")
+    ap.add_argument(
+        "--optimizer",
+        default="kfac_s050",
+        choices=["adamw", "kfac_s050", "kfac_s100", "kfac_adaptive", "input_white_s100"],
+    )
+    ap.add_argument("--steps", type=int, default=20000)
+    ap.add_argument("--batch_size", type=int, default=64, help="Global microbatch size across all TPU chips")
+    ap.add_argument("--grad_accum", type=int, default=2)
+    ap.add_argument("--seq_len", type=int, default=None, help="Defaults to preset max_len")
+    ap.add_argument("--lr", type=float, default=6e-4)
+    ap.add_argument("--warmup", type=int, default=300)
+    ap.add_argument("--weight_decay", type=float, default=0.1)
+    ap.add_argument("--clip_norm", type=float, default=1.0)
+    ap.add_argument("--damping", type=float, default=0.05)
+    ap.add_argument("--damping_mode", default="relative", choices=["relative", "absolute"])
+    ap.add_argument("--eig_freq", type=int, default=100)
+    ap.add_argument("--cov_freq", type=int, default=1)
+    ap.add_argument("--eig_device", default="device", choices=["cpu", "device"])
+    ap.add_argument("--eig_dtype", default="float32", choices=["float32", "float64"])
+    ap.add_argument("--compute_dtype", default=None, choices=["bfloat16", "float32"])
+    ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--resume", action="store_true")
+    ap.add_argument("--log_every", type=int, default=20)
+    ap.add_argument("--eval_every", type=int, default=500)
+    ap.add_argument("--ckpt_every", type=int, default=1000)
+    ap.add_argument("--no_remat", action="store_true", help="Disable per-block gradient checkpointing")
+    ap.add_argument("--in_memory_data", action="store_true", help="Load train.bin/val.bin fully into host RAM")
+    ap.add_argument("--sample_prompt", default="Once upon a time")
+    args = ap.parse_args()
+
+    base_cfg = PRESETS[args.preset]
+    model_cfg = ModelConfig(
+        **{
+            **asdict(base_cfg),
+            **({"compute_dtype": args.compute_dtype} if args.compute_dtype else {}),
+        }
+    )
+    seq_len = args.seq_len or model_cfg.max_len
+
+    train_data = TokenMemmap(os.path.join(args.data_dir, "train.bin"), in_memory=args.in_memory_data)
+    val_path = os.path.join(args.data_dir, "val.bin")
+    val_data = TokenMemmap(val_path, in_memory=args.in_memory_data) if os.path.exists(val_path) else None
+
+    kfac_cfg = KFACConfig(
+        s=1.0 if args.optimizer in ("kfac_s100", "input_white_s100") else 0.5,
+        adaptive=(args.optimizer == "kfac_adaptive"),
+        input_only=(args.optimizer == "input_white_s100"),
+        damping=args.damping,
+        damping_mode=args.damping_mode,
+        eig_freq=args.eig_freq,
+        cov_freq=args.cov_freq,
+        weight_decay=args.weight_decay,
+        eig_device=args.eig_device,
+        eig_dtype=args.eig_dtype,
+    )
+
+    train(
+        model_cfg,
+        train_data=train_data,
+        val_data=val_data,
+        optimizer=args.optimizer,
+        steps=args.steps,
+        batch_size=args.batch_size,
+        grad_accum=args.grad_accum,
+        seq_len=seq_len,
+        lr=args.lr,
+        warmup=args.warmup,
+        weight_decay=args.weight_decay,
+        clip_norm=args.clip_norm,
+        seed=args.seed,
+        kfac_cfg=kfac_cfg,
+        out_dir=args.out_dir,
+        gcs_dir=args.gcs_dir,
+        resume=args.resume,
+        log_every=args.log_every,
+        eval_every=args.eval_every,
+        ckpt_every=args.ckpt_every,
+        remat=not args.no_remat,
+        sample_prompt=args.sample_prompt,
+    )
+
+
+if __name__ == "__main__":
+    main()

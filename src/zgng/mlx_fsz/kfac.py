@@ -77,7 +77,7 @@ class KFACZetaMLX:
                  min_s=0.35, max_s=1.0, damping=0.05, damping_mode="relative",
                  ema_decay=0.95, eig_freq=25, cov_freq=1, betas=(0.9, 0.999),
                  adam_eps=1e-8, max_out_dim=4096, input_only=False,
-                 cov_device="cpu"):
+                 cov_device="cpu", eig_dtype="float64"):
         if damping_mode not in ("relative", "absolute"):
             raise ValueError(f"unknown damping_mode: {damping_mode}")
         if cov_device not in ("cpu", "gpu"):
@@ -113,6 +113,9 @@ class KFACZetaMLX:
         self.b1, self.b2 = betas
         self.adam_eps = adam_eps
         self.cov_device = cov_device
+        if eig_dtype not in ("float32", "float64"):
+            raise ValueError(f"unknown eig_dtype: {eig_dtype}")
+        self.eig_dtype = np.float32 if eig_dtype == "float32" else np.float64
         self.step_count = 0
         self.a_count = 0
         self.g_count = 0
@@ -216,7 +219,7 @@ class KFACZetaMLX:
                 continue
             a_id = id(st["A"])
             if a_id not in eig_a_cache:
-                a_hat = np.asarray(st["A"], dtype=np.float64) / bc_a
+                a_hat = np.asarray(st["A"], dtype=self.eig_dtype) / bc_a
                 if not np.isfinite(a_hat).all():
                     continue
                 a_hat = 0.5 * (a_hat + a_hat.T)
@@ -227,7 +230,7 @@ class KFACZetaMLX:
                 eg = np.ones(self.out_dims[k], dtype=np.float64)
                 qg = np.eye(self.out_dims[k], dtype=np.float64)
             else:
-                g_hat = np.asarray(st["G"], dtype=np.float64) / bc_g
+                g_hat = np.asarray(st["G"], dtype=self.eig_dtype) / bc_g
                 if not np.isfinite(g_hat).all():
                     continue
                 g_hat = 0.5 * (g_hat + g_hat.T)
