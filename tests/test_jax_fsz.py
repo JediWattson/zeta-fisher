@@ -295,3 +295,27 @@ assert len(h["loss"]) >= 2 and np.isfinite(h["loss"][-1])
 """
     res = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True)
     assert res.returncode == 0, f"stderr:\n{res.stderr}\nstdout:\n{res.stdout}"
+
+
+def test_mlx_infer_matches_jax_and_kv_cache(tmp_path):
+    mx = pytest.importorskip("mlx.core")
+    from zgng.jax_fsz.infer_mlx import MLXCausalLM
+    from zgng.jax_fsz.train import _flatten_tree_np
+
+    cfg = PRESETS["smoke"]
+    params = init_params(cfg, jax.random.PRNGKey(3))
+    wpath = tmp_path / "smoke_weights.npz"
+    np.savez(wpath, **_flatten_tree_np({"params": params}))
+
+    toks = np.array([[1, 5, 12, 3, 9, 42, 7]], dtype=np.int32)
+    jax_logits, _ = forward(params, jnp.asarray(toks), cfg, remat=False)
+    jax_logits = np.asarray(jax_logits)
+
+    lm = MLXCausalLM(str(wpath), preset="smoke", dtype=mx.float32)
+    mlx_logits = lm.forward_all_logits(toks)
+    np.testing.assert_allclose(mlx_logits, jax_logits, atol=2e-3, rtol=2e-3)
+
+    _, cache = lm._forward_step(mx.array(toks[:, :-1]), None)
+    cached_last, _ = lm._forward_step(mx.array(toks[:, -1:]), cache)
+    mx.eval(cached_last)
+    np.testing.assert_allclose(np.asarray(cached_last[0]), mlx_logits[0, -1], atol=2e-3, rtol=2e-3)
