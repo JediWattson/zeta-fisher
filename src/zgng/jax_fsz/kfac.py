@@ -394,8 +394,10 @@ def _batched_eigh_sharded(
             mats = jax.device_put(mats, sharding)
             bcs = jax.device_put(bcs, bc_sharding)
         eigs, qs = _batched_eigh_device(mats, bcs)
+        del mats, bcs
         for i, (key, _, _) in enumerate(group):
             out[key] = (eigs[i], qs[i])
+        del eigs, qs
     return out
 
 
@@ -458,7 +460,7 @@ def refresh_preconditioners(
                 svals.append(s_l)
                 continue
 
-            eg, qg = eig_all[f"G:{key}"]
+            eg, qg = eig_all.pop(f"G:{key}")
             g_norm = float(jnp.maximum(jnp.mean(eg), 1e-12))
             if cfg.damping_mode == "relative":
                 d_a = cfg.damping * a_norm
@@ -484,7 +486,10 @@ def refresh_preconditioners(
             p_g[key] = _build_precond_device(
                 eg, qg, jnp.asarray(d_g, jnp.float32), jnp.asarray(s_l, jnp.float32)
             )
+            del eg, qg
             svals.append(s_l)
+        for a_name in set(PROJ_TO_A[p] for p in projs):
+            eig_all.pop(f"A:b{l}.{a_name}", None)
 
     jax.block_until_ready((p_a, p_g))
     stats = {

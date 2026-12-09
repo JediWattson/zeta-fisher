@@ -90,16 +90,25 @@ def _flatten_tree_np(tree: Any, prefix: str = "") -> dict[str, np.ndarray]:
     return out
 
 
-def _unflatten_like(template: Any, flat: dict[str, np.ndarray], prefix: str = "") -> Any:
+def _unflatten_like(
+    template: Any,
+    flat: dict[str, np.ndarray],
+    prefix: str = "",
+    sharding: NamedSharding | None = None,
+) -> Any:
     if isinstance(template, dict):
-        return {k: _unflatten_like(v, flat, f"{prefix}{k}.") for k, v in template.items()}
+        return {k: _unflatten_like(v, flat, f"{prefix}{k}.", sharding) for k, v in template.items()}
     if isinstance(template, list):
-        return [_unflatten_like(v, flat, f"{prefix}{i}.") for i, v in enumerate(template)]
+        return [_unflatten_like(v, flat, f"{prefix}{i}.", sharding) for i, v in enumerate(template)]
     if isinstance(template, tuple) and hasattr(template, "_fields"):
-        vals = [_unflatten_like(getattr(template, f), flat, f"{prefix}{f}.") for f in template._fields]
+        vals = [
+            _unflatten_like(getattr(template, f), flat, f"{prefix}{f}.", sharding) for f in template._fields
+        ]
         return type(template)(*vals)
-    arr = flat[prefix.rstrip(".")]
-    return jnp.asarray(arr, dtype=template.dtype)
+    arr = np.asarray(flat[prefix.rstrip(".")], dtype=np.dtype(template.dtype))
+    if sharding is not None:
+        return jax.device_put(arr, sharding)
+    return jnp.asarray(arr)
 
 
 def save_checkpoint(
@@ -139,6 +148,8 @@ def load_checkpoint(
     out_dir: str,
     params_template: Any,
     opt_template: Any,
+    *,
+    sharding: NamedSharding | None = None,
 ) -> tuple[int, Any, Any, dict[str, Any]] | None:
     latest_path = os.path.join(out_dir, "latest.json")
     if not os.path.exists(latest_path):
@@ -146,9 +157,12 @@ def load_checkpoint(
     with open(latest_path) as f:
         meta = json.load(f)
     ckpt_path = os.path.join(out_dir, meta["ckpt_file"])
-    data = np.load(ckpt_path)
-    flat = {k: data[k] for k in data.files}
-    restored = _unflatten_like({"params": params_template, "opt_state": opt_template}, flat)
+    with np.load(ckpt_path) as data:
+        flat = {k: data[k] for k in data.files}
+    restored = _unflatten_like(
+        {"params": params_template, "opt_state": opt_template}, flat, sharding=sharding
+    )
+    del flat
     return int(meta["step"]), restored["params"], restored["opt_state"], meta
 
 
@@ -197,24 +211,31 @@ def train(
         )
 
     key = jax.random.PRNGKey(seed)
-    params = init_params(model_cfg, key)
-    opt_state: KFACState | AdamWState = (
-        init_kfac_state(params, model_cfg, kfac_cfg) if use_kfac else init_adamw_state(params)
-    )
-
     start_step = 0
     last_eig_step: int | None = None
     warmup_refreshed = False
-    if resume:
-        loaded = load_checkpoint(out_dir, params, opt_state)
-        if loaded is not None:
-            start_step, params, opt_state, meta = loaded
-            last_eig_step = meta.get("last_eig_step")
-            warmup_refreshed = bool(meta.get("warmup_refreshed", False))
-            print(f"Resumed from step {start_step}", flush=True)
 
-    params = jax.device_put(params, replicated)
-    opt_state = jax.device_put(opt_state, replicated)
+    def _init_all(k):
+        p = init_params(model_cfg, k)
+        o: KFACState | AdamWState = (
+            init_kfac_state(p, model_cfg, kfac_cfg) if use_kfac else init_adamw_state(p)
+        )
+        return p, o
+
+    loaded = None
+    if resume and os.path.exists(os.path.join(out_dir, "latest.json")):
+        p_tmpl, o_tmpl = jax.eval_shape(_init_all, key)
+        loaded = load_checkpoint(out_dir, p_tmpl, o_tmpl, sharding=replicated)
+    if loaded is not None:
+        start_step, params, opt_state, meta = loaded
+        last_eig_step = meta.get("last_eig_step")
+        warmup_refreshed = bool(meta.get("warmup_refreshed", False))
+        del loaded
+        print(f"Resumed from step {start_step}", flush=True)
+    else:
+        params, opt_state = _init_all(key)
+        params = jax.device_put(params, replicated)
+        opt_state = jax.device_put(opt_state, replicated)
 
     n_params = count_params(params)
     tokens_per_step = batch_size * grad_accum * seq_len
@@ -327,6 +348,7 @@ def train(
             )
             if do_ref:
                 g_count_int = int(jax.device_get(opt_state.g_count))
+                opt_state = opt_state._replace(p_a={}, p_g={})
                 p_a, p_g, last_kfac_stats = refresh_preconditioners(
                     opt_state.a_ema,
                     opt_state.g_ema,
@@ -340,6 +362,7 @@ def train(
                     p_a=jax.device_put(p_a, replicated),
                     p_g=jax.device_put(p_g, replicated),
                 )
+                del p_a, p_g
                 last_eig_step = step
 
         params, opt_state, gnorm = apply_opt_step(
