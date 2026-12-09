@@ -12,6 +12,7 @@ checkpoint on conversational + instruction data (``HuggingFaceTB/smoltalk``
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import math
 import os
 import time
@@ -22,10 +23,11 @@ import mlx.core as mx
 import mlx.nn as nn
 from mlx.utils import tree_flatten, tree_map, tree_unflatten
 import numpy as np
+from scipy.linalg import eigh as scipy_eigh
 import tiktoken
 
 from .infer_mlx import EOT_TOKEN, MLXCausalLM, SamplingConfig
-from .model import PRESETS, ModelConfig
+from .model import PRESETS, PROJ_TO_A, PROJS, ModelConfig
 
 USER_PREFIX = "User: "
 ASST_PREFIX = "Assistant:"
@@ -233,7 +235,46 @@ def save_weights_fp16(params: dict[str, Any], out_path: str) -> None:
     os.replace(tmp_path, out_path)
 
 
-def forward_train(params: dict[str, Any], tokens: mx.array, cfg: ModelConfig) -> mx.array:
+def _kfac_linear_mlx(
+    x: mx.array,
+    w_fp32: mx.array,
+    key: str,
+    cov_cap: dict[str, mx.array] | None,
+    dtype: mx.Dtype,
+) -> mx.array:
+    if cov_cap is None:
+        return x @ w_fp32.astype(dtype).T
+
+    @mx.custom_function
+    def _fn(x_: mx.array, w_: mx.array) -> mx.array:
+        return x_ @ w_.astype(dtype).T
+
+    @_fn.vjp
+    def _vjp(primals, cotangent, output):
+        x_, w_ = primals
+        ct2 = cotangent.reshape(-1, cotangent.shape[-1])
+        x2 = x_.reshape(-1, x_.shape[-1])
+        ct_f32 = ct2.astype(mx.float32)
+        n = float(ct_f32.shape[0])
+        cov_cap[f"G:{key}"] = (ct_f32.T @ ct_f32) * n
+        dx = cotangent @ w_.astype(cotangent.dtype)
+        dw = (ct_f32.T @ x2.astype(mx.float32)).astype(w_.dtype)
+        return dx, dw
+
+    return _fn(x, w_fp32)
+
+
+def _input_cov_mlx(x: mx.array) -> mx.array:
+    flat = mx.stop_gradient(x).reshape(-1, x.shape[-1]).astype(mx.float32)
+    return (flat.T @ flat) / float(flat.shape[0])
+
+
+def forward_train(
+    params: dict[str, Any],
+    tokens: mx.array,
+    cfg: ModelConfig,
+    cov_cap: dict[str, mx.array] | None = None,
+) -> mx.array:
     """Bit-matched bfloat16 forward pass returning fp32 logits ``(B, T, V)``."""
     B, T = tokens.shape
     dtype = mx.bfloat16
@@ -243,11 +284,14 @@ def forward_train(params: dict[str, Any], tokens: mx.array, cfg: ModelConfig) ->
     tok_emb = params["tok_emb"].astype(dtype)
     x = tok_emb[tokens]
 
-    for blk in params["blocks"]:
+    for l, blk in enumerate(params["blocks"]):
         h1 = mx.fast.rms_norm(x, blk["ln1"].astype(dtype), 1e-6)
-        q = (h1 @ blk["q"].astype(dtype).T).reshape(B, T, n_h, d_h)
-        k = (h1 @ blk["k"].astype(dtype).T).reshape(B, T, n_h, d_h)
-        v = (h1 @ blk["v"].astype(dtype).T).reshape(B, T, n_h, d_h)
+        if cov_cap is not None:
+            cov_cap[f"A:b{l}.qkv"] = _input_cov_mlx(h1)
+
+        q = _kfac_linear_mlx(h1, blk["q"], f"b{l}.q", cov_cap, dtype).reshape(B, T, n_h, d_h)
+        k = _kfac_linear_mlx(h1, blk["k"], f"b{l}.k", cov_cap, dtype).reshape(B, T, n_h, d_h)
+        v = _kfac_linear_mlx(h1, blk["v"], f"b{l}.v", cov_cap, dtype).reshape(B, T, n_h, d_h)
 
         if cfg.qk_norm:
             q = mx.fast.rms_norm(q, blk["q_norm"].astype(dtype), 1e-6)
@@ -263,11 +307,17 @@ def forward_train(params: dict[str, Any], tokens: mx.array, cfg: ModelConfig) ->
 
         attn = mx.fast.scaled_dot_product_attention(q, k, v, scale=scale, mask="causal")
         merged = attn.transpose(0, 2, 1, 3).reshape(B, T, cfg.d_model)
-        x = x + (merged @ blk["o"].astype(dtype).T)
+        if cov_cap is not None:
+            cov_cap[f"A:b{l}.o"] = _input_cov_mlx(merged)
+        x = x + _kfac_linear_mlx(merged, blk["o"], f"b{l}.o", cov_cap, dtype)
 
         h2 = mx.fast.rms_norm(x, blk["ln2"].astype(dtype), 1e-6)
-        mlp_h = nn.gelu_approx(h2 @ blk["fc1"].astype(dtype).T)
-        x = x + (mlp_h @ blk["fc2"].astype(dtype).T)
+        if cov_cap is not None:
+            cov_cap[f"A:b{l}.fc1"] = _input_cov_mlx(h2)
+        mlp_h = nn.gelu_approx(_kfac_linear_mlx(h2, blk["fc1"], f"b{l}.fc1", cov_cap, dtype))
+        if cov_cap is not None:
+            cov_cap[f"A:b{l}.fc2"] = _input_cov_mlx(mlp_h)
+        x = x + _kfac_linear_mlx(mlp_h, blk["fc2"], f"b{l}.fc2", cov_cap, dtype)
 
     h_f = mx.fast.rms_norm(x, params["ln_f"].astype(dtype), 1e-6)
     logits = h_f @ tok_emb.T
@@ -280,11 +330,177 @@ def masked_ce_loss(
     y: mx.array,
     m: mx.array,
     cfg: ModelConfig,
+    cov_cap: dict[str, mx.array] | None = None,
 ) -> mx.array:
-    logits = forward_train(params, x, cfg)
+    logits = forward_train(params, x, cfg, cov_cap=cov_cap)
     per_tok = nn.losses.cross_entropy(logits, y, reduction="none")
     denom = mx.maximum(mx.sum(m), mx.array(1.0, dtype=mx.float32))
     return mx.sum(per_tok * m) / denom
+
+
+def _eigh_normed_fp32(mat: np.ndarray, bc: float) -> tuple[np.ndarray, np.ndarray] | None:
+    arr = np.asarray(mat, dtype=np.float32) / np.float32(bc)
+    if not np.isfinite(arr).all():
+        return None
+    arr = 0.5 * (arr + arr.T)
+    scale = float(np.mean(np.diag(arr)))
+    if not math.isfinite(scale) or scale <= 1e-30:
+        scale = 1.0
+    normed = arr / np.float32(scale)
+    with np.errstate(all="ignore"):
+        eig, q = scipy_eigh(normed, check_finite=False)
+    return np.maximum(eig.astype(np.float64) * scale, 0.0), q.astype(np.float32)
+
+
+def _build_precond_np(eig: np.ndarray, q: np.ndarray, d: float, s: float) -> np.ndarray:
+    eig_d = eig + d
+    mean_d = max(float(np.mean(eig_d)), 1e-12)
+    inv = np.power(eig_d / mean_d, -s).astype(np.float32)
+    with np.errstate(all="ignore"):
+        return (q * inv[None, :]) @ q.T
+
+
+class KFACZetaSFT:
+    """Memory-lean MLX K-FAC Spectral-Zeta preconditioner for 124M SFT on 16 GB Apple Silicon."""
+
+    def __init__(
+        self,
+        cfg: ModelConfig,
+        *,
+        s: float = 0.5,
+        adaptive: bool = False,
+        damping: float = 0.05,
+        ema_decay: float = 0.95,
+        eig_freq: int = 75,
+        bootstrap_steps: int = 15,
+        target_log_spread: float = 2.0,
+        min_s: float = 0.35,
+        max_s: float = 1.0,
+    ):
+        self.cfg = cfg
+        self.s = s
+        self.adaptive = adaptive
+        self.damping = damping
+        self.ema_decay = ema_decay
+        self.eig_freq = eig_freq
+        self.bootstrap_steps = bootstrap_steps
+        self.target_log_spread = target_log_spread
+        self.min_s = min_s
+        self.max_s = max_s
+
+        self.a_ema: dict[str, mx.array] = {}
+        self.g_ema: dict[str, mx.array] = {}
+        self.p_a: dict[str, mx.array] = {}
+        self.p_g: dict[str, mx.array] = {}
+        self.cov_count = 0
+        self.bootstrapped = False
+        self.last_refresh_step: int | None = None
+        self.last_stats: dict[str, float] = {}
+
+        in_dims = {"qkv": cfg.d_model, "o": cfg.d_model, "fc1": cfg.d_model, "fc2": cfg.d_ff}
+        out_dims = {"q": cfg.d_model, "k": cfg.d_model, "v": cfg.d_model, "o": cfg.d_model, "fc1": cfg.d_ff, "fc2": cfg.d_model}
+        for l in range(cfg.n_layers):
+            for ak, dim in in_dims.items():
+                self.a_ema[f"b{l}.{ak}"] = mx.zeros((dim, dim), dtype=mx.float32)
+            for p, dim in out_dims.items():
+                self.g_ema[f"b{l}.{p}"] = mx.zeros((dim, dim), dtype=mx.float32)
+        mx.eval(self.a_ema, self.g_ema)
+
+    def update_cov(self, cov_cap: dict[str, mx.array]) -> None:
+        d = self.ema_decay
+        for k in list(self.a_ema.keys()):
+            ak = f"A:{k}"
+            if ak in cov_cap:
+                self.a_ema[k] = d * self.a_ema[k] + (1.0 - d) * cov_cap[ak]
+        for k in list(self.g_ema.keys()):
+            gk = f"G:{k}"
+            if gk in cov_cap:
+                self.g_ema[k] = d * self.g_ema[k] + (1.0 - d) * cov_cap[gk]
+        self.cov_count += 1
+        mx.eval(self.a_ema, self.g_ema)
+
+    def maybe_refresh(self, step: int) -> bool:
+        need_boot = (not self.bootstrapped) and self.cov_count >= self.bootstrap_steps
+        need_period = self.bootstrapped and (
+            self.last_refresh_step is None or (step - self.last_refresh_step) >= self.eig_freq
+        )
+        if not (need_boot or need_period):
+            return False
+
+        t0 = time.perf_counter()
+        bc = 1.0 - self.ema_decay ** max(self.cov_count, 1)
+
+        # Free old preconditioners before computing new ones to keep RAM low.
+        self.p_a.clear()
+        self.p_g.clear()
+
+        items: list[tuple[str, np.ndarray]] = [
+            (f"A:{k}", np.asarray(v)) for k, v in self.a_ema.items()
+        ] + [
+            (f"G:{k}", np.asarray(v)) for k, v in self.g_ema.items()
+        ]
+        # Run 3072x3072 eighs with limited parallelism (Apple Accelerate AMX already parallelizes internally).
+        results: dict[str, tuple[np.ndarray, np.ndarray] | None] = {}
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            futs = {k: pool.submit(_eigh_normed_fp32, mat, bc) for k, mat in items}
+            for k, fut in futs.items():
+                results[k] = fut.result()
+
+        svals: list[float] = []
+        pa_cache: dict[tuple[str, float, float], mx.array] = {}
+        for l in range(self.cfg.n_layers):
+            for proj in PROJS:
+                key = f"b{l}.{proj}"
+                akey = f"b{l}.{PROJ_TO_A[proj]}"
+                ra = results.get(f"A:{akey}")
+                rg = results.get(f"G:{key}")
+                if ra is None or rg is None:
+                    continue
+                ea, qa = ra
+                eg, qg = rg
+                a_norm = max(float(np.mean(ea)), 1e-12)
+                g_norm = max(float(np.mean(eg)), 1e-12)
+                d_a = self.damping * a_norm
+                d_g = self.damping * g_norm
+                if self.adaptive:
+                    la = np.log(np.maximum(ea + d_a, 1e-12))
+                    lg = np.log(np.maximum(eg + d_g, 1e-12))
+                    var_a = float(np.mean((la - np.mean(la)) ** 2))
+                    var_g = float(np.mean((lg - np.mean(lg)) ** 2))
+                    s_l = min(max(self.target_log_spread / math.sqrt(max(var_a + var_g, 1e-12)), self.min_s), self.max_s)
+                else:
+                    s_l = self.s
+
+                ck = (akey, s_l, d_a)
+                if ck not in pa_cache:
+                    pa_cache[ck] = mx.array(_build_precond_np(ea, qa, d_a, s_l))
+                self.p_a[key] = pa_cache[ck]
+                self.p_g[key] = mx.array(_build_precond_np(eg, qg, d_g, s_l))
+                svals.append(s_l)
+
+        mx.eval(self.p_a, self.p_g)
+        self.bootstrapped = True
+        self.last_refresh_step = step
+        self.last_stats = {
+            "s_mean": float(np.mean(svals)) if svals else self.s,
+            "refresh_sec": time.perf_counter() - t0,
+        }
+        return True
+
+    def precondition_graft(self, flat_key: str, grad: mx.array, adam_upd: mx.array) -> mx.array:
+        # flat_key looks like "blocks.3.fc1"
+        if not flat_key.startswith("blocks."):
+            return adam_upd
+        parts = flat_key.split(".")
+        if len(parts) != 3:
+            return adam_upd
+        k = f"b{parts[1]}.{parts[2]}"
+        if k not in self.p_a or k not in self.p_g:
+            return adam_upd
+        kfac_raw = self.p_g[k] @ grad @ self.p_a[k]
+        adam_norm = mx.sqrt(mx.sum(adam_upd * adam_upd))
+        kfac_norm = mx.sqrt(mx.sum(kfac_raw * kfac_raw))
+        return kfac_raw * (adam_norm / (kfac_norm + 1e-12))
 
 
 def pad_batch(
@@ -322,18 +538,22 @@ def run_sft(
     weights_path: str,
     out_path: str,
     preset: str = "gpt124m",
+    optimizer: str = "kfac_s050",
+    damping: float = 0.05,
+    eig_freq: int = 75,
+    bootstrap_steps: int = 15,
     epochs: int = 2,
     max_steps: int | None = None,
     batch_size: int = 4,
-    grad_accum: int = 8,
-    max_len: int = 384,
+    grad_accum: int = 4,
+    max_len: int = 320,
     lr: float = 5e-5,
-    warmup: int = 40,
+    warmup: int = 30,
     weight_decay: float = 0.01,
     clip_norm: float = 1.0,
     smoltalk_repeat: int = 3,
     max_alpaca: int = 12000,
-    eval_every: int = 150,
+    eval_every: int = 75,
     log_every: int = 15,
     seed: int = 42,
 ) -> dict[str, Any]:
@@ -341,6 +561,7 @@ def run_sft(
     mx.set_cache_limit(2 * 1024**3)
     enc = tiktoken.get_encoding("gpt2")
 
+    use_kfac = optimizer != "adamw"
     print("Building SFT dataset (smoltalk everyday-conversations + alpaca-cleaned)...", flush=True)
     train_data, val_data = build_sft_dataset(
         enc,
@@ -357,7 +578,7 @@ def run_sft(
 
     print(
         f"SFT data: {len(train_data):,} train / {len(val_data):,} val examples | "
-        f"eff_batch={eff_batch} ({batch_size}x{grad_accum}) | steps={total_steps} ({epochs} ep)",
+        f"opt={optimizer} | eff_batch={eff_batch} ({batch_size}x{grad_accum}) | steps={total_steps}",
         flush=True,
     )
 
@@ -365,6 +586,19 @@ def run_sft(
     adam_m = tree_map(lambda p: mx.zeros_like(p), params)
     adam_v = tree_map(lambda p: mx.zeros_like(p), params)
     mx.eval(adam_m, adam_v)
+
+    kfac = (
+        KFACZetaSFT(
+            cfg,
+            s=1.0 if optimizer == "kfac_s100" else 0.5,
+            adaptive=(optimizer == "kfac_adaptive"),
+            damping=damping,
+            eig_freq=eig_freq,
+            bootstrap_steps=bootstrap_steps,
+        )
+        if use_kfac
+        else None
+    )
 
     loss_and_grad = mx.value_and_grad(lambda p, x, y, m: masked_ce_loss(p, x, y, m, cfg))
 
@@ -405,7 +639,7 @@ def run_sft(
 
         grad_acc = None
         loss_acc = 0.0
-        for _ in range(grad_accum):
+        for micro in range(grad_accum):
             if b_cursor >= len(batch_queue):
                 batch_queue = _make_bucketed_batches(train_data)
                 b_cursor = 0
@@ -415,14 +649,25 @@ def run_sft(
             xb, yb, mb, _ = pad_batch(batch)
             win_toks += int(xb.size)
 
-            lv, gr = loss_and_grad(params, xb, yb, mb)
-            mx.eval(lv, gr)
+            if kfac is not None and micro == 0:
+                cov_cap: dict[str, mx.array] = {}
+                lg_cov = mx.value_and_grad(lambda p, x, y, m: masked_ce_loss(p, x, y, m, cfg, cov_cap=cov_cap))
+                lv, gr = lg_cov(params, xb, yb, mb)
+                mx.eval(lv, gr, cov_cap)
+                kfac.update_cov(cov_cap)
+                cov_cap.clear()
+            else:
+                lv, gr = loss_and_grad(params, xb, yb, mb)
+                mx.eval(lv, gr)
             loss_acc += float(lv.item()) / grad_accum
             if grad_acc is None:
                 grad_acc = gr
             else:
                 grad_acc = tree_map(lambda a, b: a + b, grad_acc, gr)
                 mx.eval(grad_acc)
+
+        if kfac is not None:
+            kfac.maybe_refresh(step)
 
         inv_acc = 1.0 / grad_accum
         grad_acc = tree_map(lambda g: g * inv_acc, grad_acc)
@@ -447,7 +692,8 @@ def run_sft(
             v_new = b2 * v + (1.0 - b2) * (g_c * g_c)
             m_hat = m_new / bc1
             v_hat = v_new / bc2
-            upd = m_hat / (mx.sqrt(v_hat) + eps)
+            adam_upd = m_hat / (mx.sqrt(v_hat) + eps)
+            upd = kfac.precondition_graft(k, g_c, adam_upd) if kfac is not None else adam_upd
             if p.ndim >= 2 and weight_decay > 0.0:
                 p_new = p * (1.0 - cur_lr * weight_decay) - cur_lr * upd
             else:
@@ -468,9 +714,14 @@ def run_sft(
             t_win = now
             win_toks = 0
             eta_min = ((total_steps - step) * (now - t_all) / step) / 60.0
+            extra = (
+                f"  s={kfac.last_stats['s_mean']:.2f} ref={kfac.last_stats['refresh_sec']:.1f}s"
+                if (kfac is not None and kfac.last_stats)
+                else ""
+            )
             print(
                 f"step {step:5d}/{total_steps}  loss={loss_acc:.4f}  gnorm={float(gnorm.item()):.2f}  "
-                f"lr={cur_lr:.2e}  {tps:,.0f} tok/s  eta={eta_min:.1f}m",
+                f"lr={cur_lr:.2e}  {tps:,.0f} tok/s  eta={eta_min:.1f}m{extra}",
                 flush=True,
             )
 
@@ -511,18 +762,22 @@ def main() -> None:
     ap.add_argument("--weights", default="results/gpt124m_kfac/gpt124m_kfac_weights_fp16.npz")
     ap.add_argument("--out", default="results/gpt124m_kfac/gpt124m_kfac_sft_fp16.npz")
     ap.add_argument("--preset", default="gpt124m", choices=list(PRESETS.keys()))
+    ap.add_argument("--optimizer", default="kfac_s050", choices=["kfac_s050", "kfac_s100", "kfac_adaptive", "adamw"])
+    ap.add_argument("--damping", type=float, default=0.05)
+    ap.add_argument("--eig_freq", type=int, default=75)
+    ap.add_argument("--bootstrap_steps", type=int, default=15)
     ap.add_argument("--epochs", type=int, default=2)
     ap.add_argument("--max_steps", type=int, default=None)
     ap.add_argument("--batch_size", type=int, default=4)
-    ap.add_argument("--grad_accum", type=int, default=8)
-    ap.add_argument("--max_len", type=int, default=384)
+    ap.add_argument("--grad_accum", type=int, default=4)
+    ap.add_argument("--max_len", type=int, default=320)
     ap.add_argument("--lr", type=float, default=5e-5)
-    ap.add_argument("--warmup", type=int, default=40)
+    ap.add_argument("--warmup", type=int, default=30)
     ap.add_argument("--weight_decay", type=float, default=0.01)
     ap.add_argument("--clip_norm", type=float, default=1.0)
     ap.add_argument("--smoltalk_repeat", type=int, default=3)
     ap.add_argument("--max_alpaca", type=int, default=12000)
-    ap.add_argument("--eval_every", type=int, default=150)
+    ap.add_argument("--eval_every", type=int, default=75)
     ap.add_argument("--log_every", type=int, default=15)
     ap.add_argument("--seed", type=int, default=42)
     args = ap.parse_args()
@@ -531,6 +786,10 @@ def main() -> None:
         weights_path=args.weights,
         out_path=args.out,
         preset=args.preset,
+        optimizer=args.optimizer,
+        damping=args.damping,
+        eig_freq=args.eig_freq,
+        bootstrap_steps=args.bootstrap_steps,
         epochs=args.epochs,
         max_steps=args.max_steps,
         batch_size=args.batch_size,
