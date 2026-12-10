@@ -297,7 +297,7 @@ def train(
         def microbatch_no_cov_dllm(p, x0, xt, t, mask):
             return jax.value_and_grad(_loss_no_cov)(p, x0, xt, t, mask)
 
-        @jax.jit
+        @jax.jit(donate_argnums=(1, 2, 3, 4))
         def microbatch_with_cov_dllm(p, a_ema, g_ema, a_count, g_count, x0, xt, t, mask):
             dg = make_dummy_g(model_cfg, max_out_dim=kfac_cfg.max_out_dim)
             (loss, a_covs), (grads, g_covs) = jax.value_and_grad(
@@ -334,7 +334,7 @@ def train(
         def microbatch_no_cov(p, x, y):
             return jax.value_and_grad(_loss_no_cov)(p, x, y)
 
-        @jax.jit
+        @jax.jit(donate_argnums=(1, 2, 3, 4))
         def microbatch_with_cov_and_ema(p, a_ema, g_ema, a_count, g_count, x, y):
             dg = make_dummy_g(model_cfg, max_out_dim=kfac_cfg.max_out_dim)
             (loss, a_covs), (grads, g_covs) = jax.value_and_grad(
@@ -351,19 +351,44 @@ def train(
             logits, _ = forward(p, x, model_cfg, dummy_g=None, capture_a=False, remat=False)
             return cross_entropy_loss(logits, y)
 
-    @jax.jit
-    def apply_opt_step(p, grads, st, lr_arr):
+    @jax.jit(donate_argnums=(0, 1, 2, 3, 4))
+    def apply_opt_step_kfac(p, grads, adam_m, adam_v, step_arr, p_a, p_g, lr_arr):
         if clip_norm is not None and clip_norm > 0.0:
             grads, gnorm = clip_grads_global_norm(grads, clip_norm)
         else:
             gnorm = jnp.asarray(0.0, dtype=jnp.float32)
-        if use_kfac:
-            new_p, new_st = apply_kfac_step(p, grads, st, lr_arr, model_cfg, kfac_cfg)
+        st = KFACState(
+            step=step_arr,
+            a_count=step_arr,
+            g_count=step_arr,
+            adam_m=adam_m,
+            adam_v=adam_v,
+            a_ema={},
+            g_ema={},
+            p_a=p_a,
+            p_g=p_g,
+        )
+        new_p, new_st = apply_kfac_step(p, grads, st, lr_arr, model_cfg, kfac_cfg)
+        return new_p, new_st.adam_m, new_st.adam_v, new_st.step, gnorm
+
+    @jax.jit(donate_argnums=(0, 1, 2))
+    def apply_opt_step_adamw(p, grads, st, lr_arr):
+        if clip_norm is not None and clip_norm > 0.0:
+            grads, gnorm = clip_grads_global_norm(grads, clip_norm)
         else:
-            new_p, new_st = apply_adamw_step(
-                p, grads, st, lr_arr, betas=kfac_cfg.betas, eps=kfac_cfg.adam_eps, weight_decay=weight_decay
-            )
+            gnorm = jnp.asarray(0.0, dtype=jnp.float32)
+        new_p, new_st = apply_adamw_step(
+            p, grads, st, lr_arr, betas=kfac_cfg.betas, eps=kfac_cfg.adam_eps, weight_decay=weight_decay
+        )
         return new_p, new_st, gnorm
+
+    @jax.jit(donate_argnums=(0, 1, 2, 3))
+    def accum_grads_inplace(loss_acc, grad_acc, lv, gr):
+        return loss_acc + lv, jax.tree.map(jnp.add, grad_acc, gr)
+
+    @jax.jit(donate_argnums=(0, 1))
+    def scale_grads_inplace(loss_acc, grad_acc, inv_acc):
+        return loss_acc * inv_acc, jax.tree.map(lambda g: g * inv_acc, grad_acc)
 
     os.makedirs(out_dir, exist_ok=True)
     log_path = os.path.join(out_dir, "metrics.jsonl")
@@ -418,13 +443,11 @@ def train(
                 loss_acc = lv
                 grad_acc = gr
             else:
-                loss_acc = loss_acc + lv
-                grad_acc = jax.tree.map(jnp.add, grad_acc, gr)
+                loss_acc, grad_acc = accum_grads_inplace(loss_acc, grad_acc, lv, gr)
 
         if grad_accum > 1:
             inv_acc = jnp.asarray(1.0 / grad_accum, dtype=jnp.float32)
-            loss_acc = loss_acc * inv_acc
-            grad_acc = jax.tree.map(lambda g: g * inv_acc, grad_acc)
+            loss_acc, grad_acc = scale_grads_inplace(loss_acc, grad_acc, inv_acc)
 
         if use_kfac:
             a_count_int = int(jax.device_get(opt_state.a_count))
@@ -450,9 +473,23 @@ def train(
                 del p_a, p_g
                 last_eig_step = step
 
-        params, opt_state, gnorm = apply_opt_step(
-            params, grad_acc, opt_state, jnp.asarray(cur_lr, dtype=jnp.float32)
-        )
+        if use_kfac:
+            params, new_m, new_v, new_step, gnorm = apply_opt_step_kfac(
+                params,
+                grad_acc,
+                opt_state.adam_m,
+                opt_state.adam_v,
+                opt_state.step,
+                opt_state.p_a,
+                opt_state.p_g,
+                jnp.asarray(cur_lr, dtype=jnp.float32),
+            )
+            opt_state = opt_state._replace(step=new_step, adam_m=new_m, adam_v=new_v)
+        else:
+            params, opt_state, gnorm = apply_opt_step_adamw(
+                params, grad_acc, opt_state, jnp.asarray(cur_lr, dtype=jnp.float32)
+            )
+        del grad_acc
         window_steps += 1
 
         if step % log_every == 0 or step == start_step + 1 or step == steps:
