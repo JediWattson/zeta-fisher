@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import asdict
+import functools
 import json
 import math
 import os
@@ -297,7 +298,7 @@ def train(
         def microbatch_no_cov_dllm(p, x0, xt, t, mask):
             return jax.value_and_grad(_loss_no_cov)(p, x0, xt, t, mask)
 
-        @jax.jit(donate_argnums=(1, 2, 3, 4))
+        @functools.partial(jax.jit, donate_argnums=(1, 2, 3, 4))
         def microbatch_with_cov_dllm(p, a_ema, g_ema, a_count, g_count, x0, xt, t, mask):
             dg = make_dummy_g(model_cfg, max_out_dim=kfac_cfg.max_out_dim)
             (loss, a_covs), (grads, g_covs) = jax.value_and_grad(
@@ -334,7 +335,7 @@ def train(
         def microbatch_no_cov(p, x, y):
             return jax.value_and_grad(_loss_no_cov)(p, x, y)
 
-        @jax.jit(donate_argnums=(1, 2, 3, 4))
+        @functools.partial(jax.jit, donate_argnums=(1, 2, 3, 4))
         def microbatch_with_cov_and_ema(p, a_ema, g_ema, a_count, g_count, x, y):
             dg = make_dummy_g(model_cfg, max_out_dim=kfac_cfg.max_out_dim)
             (loss, a_covs), (grads, g_covs) = jax.value_and_grad(
@@ -351,7 +352,7 @@ def train(
             logits, _ = forward(p, x, model_cfg, dummy_g=None, capture_a=False, remat=False)
             return cross_entropy_loss(logits, y)
 
-    @jax.jit(donate_argnums=(0, 1, 2, 3, 4))
+    @functools.partial(jax.jit, donate_argnums=(0, 1, 2, 3, 4))
     def apply_opt_step_kfac(p, grads, adam_m, adam_v, step_arr, p_a, p_g, lr_arr):
         if clip_norm is not None and clip_norm > 0.0:
             grads, gnorm = clip_grads_global_norm(grads, clip_norm)
@@ -371,7 +372,7 @@ def train(
         new_p, new_st = apply_kfac_step(p, grads, st, lr_arr, model_cfg, kfac_cfg)
         return new_p, new_st.adam_m, new_st.adam_v, new_st.step, gnorm
 
-    @jax.jit(donate_argnums=(0, 1, 2))
+    @functools.partial(jax.jit, donate_argnums=(0, 1, 2))
     def apply_opt_step_adamw(p, grads, st, lr_arr):
         if clip_norm is not None and clip_norm > 0.0:
             grads, gnorm = clip_grads_global_norm(grads, clip_norm)
@@ -382,11 +383,11 @@ def train(
         )
         return new_p, new_st, gnorm
 
-    @jax.jit(donate_argnums=(0, 1, 2, 3))
+    @functools.partial(jax.jit, donate_argnums=(0, 1, 2, 3))
     def accum_grads_inplace(loss_acc, grad_acc, lv, gr):
         return loss_acc + lv, jax.tree.map(jnp.add, grad_acc, gr)
 
-    @jax.jit(donate_argnums=(0, 1))
+    @functools.partial(jax.jit, donate_argnums=(0, 1))
     def scale_grads_inplace(loss_acc, grad_acc, inv_acc):
         return loss_acc * inv_acc, jax.tree.map(lambda g: g * inv_acc, grad_acc)
 
