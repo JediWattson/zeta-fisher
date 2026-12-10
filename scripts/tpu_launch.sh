@@ -139,6 +139,37 @@ case "$cmd" in
       "
     ;;
 
+  prep-fineweb3b)
+    gcloud compute tpus tpu-vm ssh "$TPU_NAME" \
+      --project="$PROJECT" --zone="$ZONE" --command='
+        cd ~/zeta-fisher
+        python3 -m zgng.jax_fsz.data --dataset fineweb_edu --out_dir data/fineweb_3b --max_tokens 3000000000
+      '
+    ;;
+
+  train-dllm305m)
+    gcs_flag=""
+    [[ -n "$GCS_DIR" ]] && gcs_flag="--gcs_dir $GCS_DIR/dllm305m_3b_${OPT:-kfac_s050}"
+    opt="${OPT:-kfac_s050}"
+    lr="${LR:-4.5e-4}"
+    steps="${STEPS:-22900}"
+    gcloud compute tpus tpu-vm ssh "$TPU_NAME" \
+      --project="$PROJECT" --zone="$ZONE" --command="
+        cd ~/zeta-fisher
+        python3 -u -m zgng.jax_fsz.train \
+          --preset gpt305m --objective dllm \
+          --data_dir data/fineweb_3b \
+          --out_dir results/dllm305m_3b_${opt} \
+          --optimizer ${opt} \
+          --batch_size 32 --grad_accum 4 --seq_len 1024 \
+          --steps ${steps} --lr ${lr} --warmup 400 \
+          --eig_freq 100 --cov_freq 1 --eig_device device --eig_dtype float32 --inv_mode auto \
+          --log_every 50 --eval_every 1000 --ckpt_every 2000 --in_memory_data \
+          --sample_prompt 'The history of science shows that' \
+          --resume $gcs_flag
+      "
+    ;;
+
   ssh)
     gcloud compute tpus tpu-vm ssh "$TPU_NAME" --project="$PROJECT" --zone="$ZONE"
     ;;

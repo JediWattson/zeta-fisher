@@ -107,6 +107,15 @@ PRESETS: dict[str, ModelConfig] = {
         max_len=1024,
         compute_dtype="bfloat16",
     ),
+    "gpt305m": ModelConfig(
+        vocab_size=50304,
+        d_model=1024,
+        n_layers=24,
+        n_heads=16,
+        d_ff=3072,
+        max_len=1024,
+        compute_dtype="bfloat16",
+    ),
 }
 
 
