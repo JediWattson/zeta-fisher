@@ -117,6 +117,28 @@ case "$cmd" in
       "
     ;;
 
+  train-dllm124m-pilot)
+    gcs_flag=""
+    [[ -n "$GCS_DIR" ]] && gcs_flag="--gcs_dir $GCS_DIR/dllm124m_pilot_${OPT:-kfac_s050}"
+    opt="${OPT:-kfac_s050}"
+    lr="${LR:-6e-4}"
+    steps="${STEPS:-3820}"
+    gcloud compute tpus tpu-vm ssh "$TPU_NAME" \
+      --project="$PROJECT" --zone="$ZONE" --command="
+        cd ~/zeta-fisher
+        python3 -m zgng.jax_fsz.train \
+          --preset gpt124m --objective dllm \
+          --data_dir data/fineweb_2p5b \
+          --out_dir results/dllm124m_pilot_${opt} \
+          --optimizer ${opt} \
+          --batch_size 32 --grad_accum 4 --seq_len 1024 \
+          --steps ${steps} --lr ${lr} --warmup 200 \
+          --eig_freq 100 --cov_freq 1 --eig_device device --eig_dtype float32 --inv_mode auto \
+          --log_every 25 --eval_every 500 --ckpt_every 1000 --in_memory_data \
+          --resume $gcs_flag
+      "
+    ;;
+
   ssh)
     gcloud compute tpus tpu-vm ssh "$TPU_NAME" --project="$PROJECT" --zone="$ZONE"
     ;;

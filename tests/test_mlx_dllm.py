@@ -14,6 +14,7 @@ from zgng.mlx_fsz.dllm import (
     evaluate_dllm_binned,
     fixed_eval_batch,
     masked_diffusion_loss,
+    sample_dllm,
     sample_dllm_batch,
     sample_timesteps,
     train_dllm,
@@ -268,3 +269,45 @@ def test_fast_cholesky_and_newton_schulz_match_eigh():
                 assert rel < rtol, f"s={sval} input_only={input_only} {k}: rel={rel}"
             for key in set(d_ref) - tracked:
                 assert np.allclose(np.asarray(d_ref[key]), np.asarray(d_fast[key]))
+
+
+def test_tied_embeddings_and_kfac_training():
+    untied = MaskedDiffusionLMMLX(vocab_size=64, d_model=32, n_heads=4,
+                                  n_layers=2, d_ff=64, tie_embeddings=False)
+    tied = MaskedDiffusionLMMLX(vocab_size=64, d_model=32, n_heads=4,
+                                n_layers=2, d_ff=64, tie_embeddings=True)
+    assert tied.head is None
+    assert "head" not in tied.linear_keys()
+    assert untied.count_params() - tied.count_params() == 64 * 32 + 64
+
+    rng = np.random.default_rng(0)
+    data = rng.integers(0, 64, size=2048, dtype=np.uint8)
+    kfac = KFACZetaMLX(tied, s=0.5, adaptive=False, eig_freq=1, cov_device="gpu")
+    hist = train_dllm(tied, data, steps=2, batch_size=4, seq_len=16, lr=1e-4,
+                      warmup=1, log_every=1, weight_decay=0.0,
+                      optimizer_name="kfac_zeta", kfac=kfac)
+    assert len(hist["loss"]) == 2
+    assert all(np.isfinite(hist["loss"]))
+
+
+def test_sample_dllm_unconditional_continuation_and_infilling():
+    model = tiny_model()
+    mask_id = model.mask_token_id
+
+    uncond = sample_dllm(model, seq_len=12, num_steps=4, temperature=0.8,
+                         top_k=16, seed=0)
+    assert uncond.shape == (12,)
+    assert np.all((uncond >= 0) & (uncond < model.vocab_size))
+
+    prompt = np.array([3, 7, 11, 15], dtype=np.int32)
+    cont = sample_dllm(model, prompt_tokens=prompt, seq_len=12, num_steps=4,
+                       temperature=0.0, seed=0)
+    assert np.array_equal(cont[:4], prompt)
+    assert np.all((cont >= 0) & (cont < model.vocab_size))
+
+    init = np.array([1, 2, mask_id, mask_id, mask_id, 5, 6], dtype=np.int32)
+    infilled = sample_dllm(model, init_tokens=init, num_steps=3,
+                           temperature=0.8, top_k=10, seed=1)
+    assert np.array_equal(infilled[:2], [1, 2])
+    assert np.array_equal(infilled[-2:], [5, 6])
+    assert np.all((infilled >= 0) & (infilled < model.vocab_size))

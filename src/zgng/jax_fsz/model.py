@@ -45,6 +45,8 @@ class ModelConfig:
     rope_theta: float = 10000.0
     qk_norm: bool = True
     compute_dtype: str = "bfloat16"
+    is_dllm: bool = False
+    clean_vocab_size: int = 0
 
     @property
     def d_head(self) -> int:
@@ -54,6 +56,18 @@ class ModelConfig:
     @property
     def jnp_dtype(self) -> jnp.dtype:
         return jnp.bfloat16 if self.compute_dtype == "bfloat16" else jnp.float32
+
+    @property
+    def effective_clean_vocab(self) -> int:
+        if self.clean_vocab_size > 0:
+            return self.clean_vocab_size
+        if self.vocab_size == 50304:
+            return 50257
+        return self.vocab_size - 1 if self.is_dllm else self.vocab_size
+
+    @property
+    def mask_token_id(self) -> int:
+        return self.effective_clean_vocab
 
 
 PRESETS: dict[str, ModelConfig] = {
@@ -98,7 +112,7 @@ PRESETS: dict[str, ModelConfig] = {
 
 def init_params(cfg: ModelConfig, key: jax.Array) -> dict[str, Any]:
     """Initialize fp32 master parameters with GPT-2 residual output scaling."""
-    keys = jax.random.split(key, 2 + cfg.n_layers * 6)
+    keys = jax.random.split(key, 4 + cfg.n_layers * 6)
     ki = 0
 
     def normal(shape, std):
@@ -127,11 +141,15 @@ def init_params(cfg: ModelConfig, key: jax.Array) -> dict[str, Any]:
             blk["k_norm"] = jnp.ones((cfg.d_head,), dtype=jnp.float32)
         blocks.append(blk)
 
-    return {
+    out: dict[str, Any] = {
         "tok_emb": normal((cfg.vocab_size, cfg.d_model), base_std),
         "ln_f": jnp.ones((cfg.d_model,), dtype=jnp.float32),
         "blocks": blocks,
     }
+    if cfg.is_dllm:
+        out["time_fc1"] = normal((cfg.d_model, cfg.d_model), base_std)
+        out["time_fc2"] = jnp.zeros((cfg.d_model, cfg.d_model), dtype=jnp.float32)
+    return out
 
 
 def count_params(params: dict[str, Any]) -> int:
@@ -266,7 +284,7 @@ def _run_block(
     q = _apply_rope(q, cos, sin)
     k = _apply_rope(k, cos, sin)
 
-    attn_out = jax.nn.dot_product_attention(q, k, v, is_causal=True)
+    attn_out = jax.nn.dot_product_attention(q, k, v, is_causal=not cfg.is_dllm)
     merged = attn_out.reshape(B, T, cfg.d_model)
     if capture_a and "o" in tracked_a:
         a_blk[f"b{layer_idx}.o"] = _input_cov(merged)
@@ -283,11 +301,23 @@ def _run_block(
     return x, a_blk
 
 
+def timestep_embedding(timesteps: jax.Array, dim: int, max_period: float = 10000.0) -> jax.Array:
+    """Sinusoidal continuous-time embedding for masked diffusion."""
+    half = dim // 2
+    freqs = jnp.exp(-math.log(max_period) * jnp.arange(half, dtype=jnp.float32) / max(half, 1))
+    args = timesteps.astype(jnp.float32)[:, None] * freqs[None, :]
+    emb = jnp.concatenate([jnp.cos(args), jnp.sin(args)], axis=-1)
+    if dim % 2:
+        emb = jnp.concatenate([emb, jnp.zeros((timesteps.shape[0], 1), dtype=jnp.float32)], axis=-1)
+    return emb
+
+
 def forward(
     params: dict[str, Any],
     tokens: jax.Array,
     cfg: ModelConfig,
     *,
+    timesteps: jax.Array | None = None,
     dummy_g: dict[str, jax.Array] | None = None,
     capture_a: bool = False,
     remat: bool = False,
@@ -296,6 +326,13 @@ def forward(
     B, T = tokens.shape
     dtype = cfg.jnp_dtype
     x = params["tok_emb"][tokens].astype(dtype)
+    if cfg.is_dllm:
+        if timesteps is None:
+            raise ValueError("timesteps must be provided when cfg.is_dllm=True")
+        t_emb = timestep_embedding(timesteps * 1000.0, cfg.d_model).astype(dtype)
+        t_emb = jax.nn.gelu(_plain_linear(t_emb, params["time_fc1"]), approximate=True)
+        t_emb = _plain_linear(t_emb, params["time_fc2"])
+        x = x + t_emb[:, None, :]
     cos, sin = _rope_freqs(T, cfg.d_head, cfg.rope_theta)
 
     a_covs: dict[str, jax.Array] | None = {} if capture_a else None
@@ -328,6 +365,24 @@ def cross_entropy_loss(logits: jax.Array, targets: jax.Array) -> jax.Array:
     log_z = jax.scipy.special.logsumexp(logits_f32, axis=-1)
     target_logits = jnp.take_along_axis(logits_f32, targets[..., None], axis=-1).squeeze(-1)
     return jnp.mean(log_z - target_logits)
+
+
+def masked_diffusion_loss(
+    logits: jax.Array,
+    targets: jax.Array,
+    timesteps: jax.Array,
+    mask: jax.Array,
+    clean_vocab_size: int,
+) -> jax.Array:
+    """Linear-schedule MDLM weighted masked-token CE in fp32 over clean vocab."""
+    logits_f32 = logits.astype(jnp.float32)
+    valid_vocab = jnp.arange(logits_f32.shape[-1])[None, None, :] < clean_vocab_size
+    clean_logits = jnp.where(valid_vocab, logits_f32, -1e9)
+    log_z = jax.scipy.special.logsumexp(clean_logits, axis=-1)
+    target_logits = jnp.take_along_axis(clean_logits, targets[..., None], axis=-1).squeeze(-1)
+    nll = log_z - target_logits
+    weighted = nll * mask.astype(jnp.float32) / timesteps.astype(jnp.float32)[:, None]
+    return jnp.mean(weighted)
 
 
 def generate(
@@ -372,3 +427,74 @@ def generate(
                 nxt = int(jax.random.categorical(sub, scaled))
         ids.append(nxt)
     return ids
+
+
+def sample_dllm_jax(
+    params: dict[str, Any],
+    cfg: ModelConfig,
+    *,
+    prompt_ids: list[int] | None = None,
+    init_ids: list[int] | None = None,
+    seq_len: int = 64,
+    num_steps: int = 32,
+    temperature: float = 0.8,
+    top_k: int = 50,
+    seed: int = 0,
+) -> list[int]:
+    """Fixed-shape jitted confidence-based iterative unmasking sampler."""
+    import numpy as np
+
+    rng = np.random.default_rng(seed)
+    mask_id = cfg.mask_token_id
+    clean_v = cfg.effective_clean_vocab
+    if init_ids is not None:
+        xt = np.asarray(init_ids, dtype=np.int32).copy()
+    else:
+        xt = np.full(seq_len, mask_id, dtype=np.int32)
+        if prompt_ids is not None:
+            p = np.asarray(prompt_ids, dtype=np.int32)
+            n = min(len(p), seq_len)
+            xt[:n] = p[:n]
+
+    total_masked = int((xt == mask_id).sum())
+    if total_masked == 0:
+        return xt.tolist()
+
+    @jax.jit
+    def _predict(p, toks, t_arr):
+        logits, _ = forward(p, toks[None, :], cfg, timesteps=t_arr, dummy_g=None, capture_a=False)
+        return logits[0, :, :clean_v]
+
+    for step_idx in range(num_steps, 0, -1):
+        masked_pos = np.flatnonzero(xt == mask_id)
+        if len(masked_pos) == 0:
+            break
+        t_arr = jnp.asarray([step_idx / float(num_steps)], dtype=jnp.float32)
+        logits_np = np.asarray(jax.device_get(_predict(params, jnp.asarray(xt), t_arr)), dtype=np.float64)[masked_pos]
+        if temperature <= 0.0:
+            x0_hat = np.argmax(logits_np, axis=-1)
+            shifted = logits_np - logits_np.max(axis=-1, keepdims=True)
+            probs = np.exp(shifted)
+            probs /= probs.sum(axis=-1, keepdims=True)
+            conf = probs[np.arange(len(masked_pos)), x0_hat]
+        else:
+            scaled = logits_np / float(temperature)
+            if top_k is not None and 0 < top_k < scaled.shape[-1]:
+                kth = np.partition(scaled, -top_k, axis=-1)[:, -top_k : -top_k + 1]
+                scaled = np.where(scaled < kth, -np.inf, scaled)
+            scaled -= scaled.max(axis=-1, keepdims=True)
+            probs = np.exp(scaled)
+            probs /= probs.sum(axis=-1, keepdims=True)
+            x0_hat = np.empty(len(masked_pos), dtype=np.int32)
+            conf = np.empty(len(masked_pos), dtype=np.float64)
+            for j in range(len(masked_pos)):
+                tok = int(rng.choice(probs.shape[-1], p=probs[j]))
+                x0_hat[j] = tok
+                conf[j] = probs[j, tok]
+
+        target_rem = 0 if step_idx == 1 else int(round((step_idx - 1) / float(num_steps) * total_masked))
+        n_unmask = len(masked_pos) if step_idx == 1 else max(len(masked_pos) - target_rem, 0)
+        if n_unmask > 0:
+            order = np.argsort(-conf)[:n_unmask]
+            xt[masked_pos[order]] = x0_hat[order]
+    return xt.tolist()

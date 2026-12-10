@@ -55,6 +55,7 @@ class KFACConfig:
     input_only: bool = False
     eig_device: str = "device"
     eig_dtype: str = "float32"
+    inv_mode: str = "auto"  # "auto" | "eigh" | "newton_schulz"
     cpu_workers: int = 0  # 0 = auto
 
 
@@ -134,6 +135,8 @@ def init_kfac_state(params: Any, model_cfg: ModelConfig, kfac_cfg: KFACConfig) -
         raise ValueError(f"unknown eig_device: {kfac_cfg.eig_device}")
     if kfac_cfg.eig_dtype not in ("float32", "float64"):
         raise ValueError(f"unknown eig_dtype: {kfac_cfg.eig_dtype}")
+    if kfac_cfg.inv_mode not in ("auto", "eigh", "newton_schulz"):
+        raise ValueError(f"unknown inv_mode: {kfac_cfg.inv_mode}")
 
     projs = tracked_projs(model_cfg, max_out_dim=kfac_cfg.max_out_dim)
     a_dims, g_dims = _layer_dims(model_cfg)
@@ -401,6 +404,73 @@ def _batched_eigh_sharded(
     return out
 
 
+def _ns_inv_sqrt_one_device(mat: jax.Array, bc: jax.Array, damping: jax.Array) -> jax.Array:
+    """Unit-trace-normalized coupled Newton-Schulz M^{-1/2} for relative-damped SPD factors."""
+    arr = mat.astype(jnp.float32) / bc
+    arr = 0.5 * (arr + arr.T)
+    scale = jnp.mean(jnp.diag(arr))
+    safe_scale = jnp.where(jnp.isfinite(scale) & (scale > 1e-30), scale, 1.0)
+    ident = jnp.eye(arr.shape[0], dtype=jnp.float32)
+    m_unit = ((arr / safe_scale) + damping * ident) / (1.0 + damping)
+    norm = jnp.maximum(jnp.linalg.norm(m_unit), 1e-12)
+    y0 = m_unit / norm
+    z0 = ident
+
+    def _body(_, state):
+        yy, zz = state
+        tt = 0.5 * (3.0 * ident - jnp.matmul(zz, yy, precision=jax.lax.Precision.HIGH))
+        return (
+            jnp.matmul(yy, tt, precision=jax.lax.Precision.HIGH),
+            jnp.matmul(tt, zz, precision=jax.lax.Precision.HIGH),
+        )
+
+    _, z = jax.lax.fori_loop(0, 14, _body, (y0, z0))
+    out = z / jnp.sqrt(norm)
+    ok = jnp.all(jnp.isfinite(out))
+    return jnp.where(ok, out, ident)
+
+
+@jax.jit
+def _batched_ns_inv_sqrt_device(mats: jax.Array, bcs: jax.Array, damping: jax.Array) -> jax.Array:
+    return jax.vmap(_ns_inv_sqrt_one_device, in_axes=(0, 0, None))(mats, bcs, damping)
+
+
+def _batched_ns_sharded(
+    items: list[tuple[str, jax.Array, float]],
+    damping: float,
+    mesh: Mesh | None,
+) -> dict[str, jax.Array]:
+    """Group square matrices by dimension and run sharded Newton-Schulz M^{-1/2} on TPU/GPU."""
+    by_dim: dict[int, list[tuple[str, jax.Array, float]]] = {}
+    for key, mat, bc in items:
+        by_dim.setdefault(mat.shape[0], []).append((key, mat, bc))
+
+    out: dict[str, jax.Array] = {}
+    n_dev = len(mesh.devices) if mesh is not None else 1
+    sharding = NamedSharding(mesh, P("data", None, None)) if mesh is not None else None
+    bc_sharding = NamedSharding(mesh, P("data")) if mesh is not None else None
+    d_arr = jnp.asarray(damping, dtype=jnp.float32)
+
+    for dim, group in by_dim.items():
+        n = len(group)
+        pad = (-n) % n_dev
+        mats = jnp.stack([m for _, m, _ in group], axis=0)
+        bcs = jnp.asarray([bc for _, _, bc in group], dtype=jnp.float32)
+        if pad > 0:
+            eye_pad = jnp.broadcast_to(jnp.eye(dim, dtype=jnp.float32), (pad, dim, dim))
+            mats = jnp.concatenate([mats, eye_pad], axis=0)
+            bcs = jnp.concatenate([bcs, jnp.ones((pad,), dtype=jnp.float32)], axis=0)
+        if sharding is not None:
+            mats = jax.device_put(mats, sharding)
+            bcs = jax.device_put(bcs, bc_sharding)
+        ps = _batched_ns_inv_sqrt_device(mats, bcs, d_arr)
+        del mats, bcs
+        for i, (key, _, _) in enumerate(group):
+            out[key] = ps[i]
+        del ps
+    return out
+
+
 def refresh_preconditioners(
     a_ema: dict[str, jax.Array],
     g_ema: dict[str, jax.Array],
@@ -424,6 +494,40 @@ def refresh_preconditioners(
     bc_a = float(1.0 - cfg.ema_decay ** max(a_count, 1))
     bc_g = float(1.0 - cfg.ema_decay ** max(g_count, 1))
     projs = tracked_projs(model_cfg, max_out_dim=cfg.max_out_dim)
+
+    use_ns = (
+        cfg.inv_mode in ("auto", "newton_schulz")
+        and not cfg.adaptive
+        and cfg.s == 0.5
+        and cfg.damping_mode == "relative"
+    )
+    if use_ns:
+        ns_items: list[tuple[str, jax.Array, float]] = [(f"A:{k}", v, bc_a) for k, v in a_ema.items()]
+        if not cfg.input_only:
+            ns_items.extend((f"G:{k}", v, bc_g) for k, v in g_ema.items())
+        ns_all = _batched_ns_sharded(ns_items, cfg.damping, mesh)
+        p_a: dict[str, jax.Array] = {}
+        p_g: dict[str, jax.Array] = {}
+        for l in range(model_cfg.n_layers):
+            for proj in projs:
+                key = f"b{l}.{proj}"
+                akey = f"b{l}.{PROJ_TO_A[proj]}"
+                p_a[key] = ns_all[f"A:{akey}"]
+                if cfg.input_only:
+                    p_g[key] = jnp.eye(g_ema[key].shape[0], dtype=jnp.float32)
+                else:
+                    p_g[key] = ns_all.pop(f"G:{key}")
+            for a_name in set(PROJ_TO_A[p] for p in projs):
+                ns_all.pop(f"A:b{l}.{a_name}", None)
+        jax.block_until_ready((p_a, p_g))
+        stats = {
+            "s_mean": cfg.s,
+            "s_min": cfg.s,
+            "s_max": cfg.s,
+            "refresh_sec": time.perf_counter() - t0,
+        }
+        return p_a, p_g, stats
+
     sqrt_d = math.sqrt(cfg.damping)
 
     # Batch and shard all A and G eigendecompositions by matrix dimension across devices.
@@ -558,9 +662,8 @@ def apply_kfac_step(
         new_blocks.append(new_blk)
 
     new_params = {
-        "tok_emb": _update_leaf(params["tok_emb"], adam_dirs["tok_emb"]),
-        "ln_f": _update_leaf(params["ln_f"], adam_dirs["ln_f"]),
-        "blocks": new_blocks,
+        k: (new_blocks if k == "blocks" else _update_leaf(v, adam_dirs[k]))
+        for k, v in params.items()
     }
     new_state = state._replace(step=step, adam_m=adam_m, adam_v=adam_v)
     return new_params, new_state

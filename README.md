@@ -63,14 +63,14 @@ transformers, with two nuanced positive findings:
 - `docs/research_report.md` — optimizer-phase empirical report
 - `docs/fsz_transformer_report.md` — transformer-phase report incl. MLX
   results, K-FAC ablations, 250M-scale Apple Silicon measurements
-- `tests/` — 94 tests
+- `tests/` — 98 tests
 
 ## Setup and verify
 
 ```bash
 python3.12 -m venv .venv
 .venv/bin/pip install -e '.[dev,mlx]'   # mlx extra is Apple-Silicon-only
-.venv/bin/python -m pytest -q          # 94 passing
+.venv/bin/python -m pytest -q          # 98 passing
 ```
 
 MLX benchmarks (Apple Silicon; downloads WikiText-2 on first run):
@@ -88,20 +88,26 @@ Tiny MNIST diffusion-transformer optimizer probe:
   --steps 500 --seeds 2 --optimizers adamw,input_white_s100,kfac_s050,kfac_s100,kfac_adaptive
 ```
 
-Byte-level RoPE masked-diffusion LM (dLLM) optimizer probe:
+RoPE masked-diffusion LM (dLLM) optimizer probes (0.89M byte WikiText-2 and 14.1M subword FineWeb-Edu):
 
 ```bash
 .venv/bin/python -m zgng.mlx_fsz.dllm_bench \
   --steps 1000 --seeds 3 --eval_split valid --optimizers kfac_s050 --lr 4e-3
+.venv/bin/python -m zgng.mlx_fsz.dllm_bench --dataset fineweb_bpe4k \
+  --d_model 384 --n_heads 6 --n_layers 6 --d_ff 1536 --batch_size 16 \
+  --steps 2000 --seeds 2 --eval_split valid --max_out_dim 2048 \
+  --optimizers kfac_s050 --lr 1e-3 --cov_freq 2 --ema_decay 0.90 --eig_freq 100 --generate_samples
 ```
 
-In the 0.89M-param RoPE dLLM probe, fusing GPU covariance updates into a single
-`mx.eval` and replacing `eigh` with Cholesky (`s=1.0`) / coupled Newton-Schulz
-(`s=0.5`) cuts K-FAC overhead from `2.00×` to `1.34–1.40×` AdamW. Fast K-FAC
-wins **both** matched-step (`2.086` vs `2.244` valid CE at 1000 steps) **and**
-wall-clock across all 3 seeds (`2.086` in `36.7 s` vs `2.153` in `39.9 s` for
-1400-step tuned AdamW, and `2.231` for time-matched input whitening). See
-`docs/fsz_transformer_report.md` for full controls and caveats.
+Fusing GPU covariance updates into a single `mx.eval` and replacing `eigh` with
+Cholesky (`s=1.0`) / coupled Newton-Schulz (`s=0.5`) cuts K-FAC overhead from
+`2.00×` to `1.34–1.45×` AdamW. Tempered `kfac_s050` wins **both** matched-step
+and wall-clock at **0.89M byte scale** (`2.086` in `36.7 s` vs `2.153` in
+`39.9 s` for 1400-step AdamW across 3 seeds) and at **14.1M subword FineWeb-Edu
+scale** with the 4096-way LM head skipped (`3.747` in `242.3 s` vs `3.771` in
+`258.6 s` for 3100-step AdamW across 2 seeds, while untempered `kfac_s100`
+regresses to `3.981`). See `docs/fsz_transformer_report.md` for full controls
+and caveats.
 
 Original PyTorch smoke benchmark:
 

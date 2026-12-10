@@ -84,3 +84,84 @@ def load_wikitext2_words(vocab_size=16000):
     out = {split: encode_words(byte_data[split], vocab)
            for split in ("train", "valid", "test")}
     return out["train"], out["valid"], out["test"], len(vocab) + 1
+
+
+def load_fineweb_bpe4k(vocab_size=4096,
+                       cache_dir=os.path.expanduser("~/.cache/zgng/fineweb_bpe4k")):
+    """Lossless compact subword vocabulary over FineWeb-Edu GPT-2 BPE tokens.
+
+    Ids ``0..255`` represent raw UTF-8 bytes; ids ``256..vocab_size-1`` are the
+    most frequent multi-byte GPT-2 BPE tokens in FineWeb-Edu train. Rare BPE
+    tokens fall back cleanly to their UTF-8 bytes so encoding/decoding is 100%
+    reversible with no ``<unk>`` token.
+    """
+    import json
+    import tiktoken
+    from .moe import load_fineweb_tokens
+
+    os.makedirs(cache_dir, exist_ok=True)
+    tr_path = os.path.join(cache_dir, f"train_v{vocab_size}.bin")
+    va_path = os.path.join(cache_dir, f"val_v{vocab_size}.bin")
+    meta_path = os.path.join(cache_dir, f"vocab_v{vocab_size}.json")
+    enc = tiktoken.get_encoding("gpt2")
+
+    if os.path.exists(tr_path) and os.path.exists(va_path) and os.path.exists(meta_path):
+        top_tokens = json.load(open(meta_path))
+        tr_arr = np.fromfile(tr_path, dtype=np.uint16)
+        va_arr = np.fromfile(va_path, dtype=np.uint16)
+    else:
+        tr_bpe, va_bpe = load_fineweb_tokens()
+        counts = np.bincount(tr_bpe, minlength=50257)
+        top_tokens = []
+        for tid in np.argsort(-counts):
+            tid_i = int(tid)
+            if tid_i == 50256:
+                continue
+            if len(enc.decode_single_token_bytes(tid_i)) > 1:
+                top_tokens.append(tid_i)
+                if len(top_tokens) == vocab_size - 256:
+                    break
+        compact_map = {tid: (256 + idx,) for idx, tid in enumerate(top_tokens)}
+        lut = [None] * 50257
+        for tid in range(50257):
+            if tid in compact_map:
+                lut[tid] = compact_map[tid]
+            elif tid == 50256:
+                lut[tid] = (10, 10)
+            else:
+                lut[tid] = tuple(enc.decode_single_token_bytes(tid))
+
+        def _convert(arr):
+            out = []
+            for tid in arr.tolist():
+                out.extend(lut[tid])
+            return np.asarray(out, dtype=np.uint16)
+
+        tr_arr = _convert(tr_bpe)
+        va_arr = _convert(va_bpe)
+        tr_arr.tofile(tr_path)
+        va_arr.tofile(va_path)
+        with open(meta_path, "w") as f:
+            json.dump(top_tokens, f)
+
+    compact_map = {tid: 256 + idx for idx, tid in enumerate(top_tokens)}
+    id_to_bytes = [bytes([i]) for i in range(256)] + [
+        enc.decode_single_token_bytes(tid) for tid in top_tokens
+    ]
+
+    def encode_text(text):
+        out = []
+        for tid in enc.encode_ordinary(text):
+            cid = compact_map.get(tid)
+            if cid is not None:
+                out.append(cid)
+            else:
+                out.extend(enc.decode_single_token_bytes(tid))
+        return np.asarray(out, dtype=np.int32)
+
+    def decode_ids(ids):
+        return b"".join(
+            id_to_bytes[int(i)] for i in ids if 0 <= int(i) < vocab_size
+        ).decode("utf-8", errors="replace")
+
+    return tr_arr, va_arr, vocab_size, encode_text, decode_ids

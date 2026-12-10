@@ -726,6 +726,59 @@ AdamW (`39.9 s`, `2.1534`) on all 3 seeds**—by **−0.0392 nats** (`kfac_s100`
 wall-clock time**, while mild tempering (`s=0.5`) also halves seed variance
 relative to `s=1.0` at `lr=6e-3` (`0.0151` vs `0.0335`).
 
+#### Scaling up: 14.1M subword FineWeb-Edu RoPE dLLM (blocks-only K-FAC, LM head skipped)
+
+To stress-test whether the wall-clock win survives scaling up 16× in parameter
+count, moving to a subword vocabulary, and skipping the output LM head (the
+realistic subword regime where only transformer blocks + time MLP receive K-FAC
+preconditioning), we built a lossless 4,096-token byte-fallback BPE vocabulary
+over the cached 8M-token FineWeb-Edu GPT-2 BPE slice (`load_fineweb_bpe4k`:
+ids `0..255` = raw UTF-8 bytes, ids `256..4095` = top 3,840 multi-byte GPT-2
+BPE tokens; 17.28M train tokens, 430.7k val tokens). Note that a preliminary
+test directly on the full 50,257-token GPT-2 vocab at 1,200 steps (2.4M tokens)
+moved only 0.25 nats below unigram (`7.64 → 7.39`) because ~85% of parameters
+and most early steps went into calibrating rare softmax entries; `V=4096` lets
+a 14.1M backbone (`d_model=384`, 6 heads, 6 layers, `d_ff=1536`,
+**14,093,440 params**) train cleanly within <25% of one epoch (4.1M tokens in
+2,000 steps at `B=16, T=128`) while `max_out_dim=2048` skips the 4096-way LM
+head.
+
+Leak-free LR scans on the last 300k train tokens (`heldout`, 1,000 steps, seed
+0; `heldout` unigram baseline 4.9815; K-FAC using `cov_freq=2, ema_decay=0.90,
+eig_freq=100, cov_device=gpu, inv_mode=auto`):
+- `adamw`: `1.5e-4→4.382`, **`3e-4→4.214`**, `6e-4→4.219`, `1e-3→4.250`, `1.5e-3→4.687`, `3e-3→4.746`
+- `input_white_s100`: `1e-3→4.492`, `2e-3→4.712` (substantially worse than AdamW)
+- `kfac_s100` (untempered): `6e-4→4.986`, **`1e-3→4.385`**, `1.5e-3→4.515`, `3e-3→4.623`, `5e-3→4.990`
+- `kfac_s050` (tempered): `6e-4→4.101`, **`1e-3→4.019`**, `1.5e-3→4.097`, `3e-3→4.428`, `5e-3→4.597`
+
+**Replicated 2-seed comparison on FineWeb-Edu BPE-4k `valid` (256 examples, unigram baseline `4.9261`):**
+
+| Method | Steps | LR | `valid` masked CE (mean ± sd) | Seeds (0 / 1) | Wall time | Ratio vs AdamW/step |
+|---|---:|---:|---:|---|---:|---:|
+| `adamw` (matched-step) | 2000 | `3e-4` | 3.9064 ± 0.0096 | 3.8996 / 3.9132 | 167.3 s | 1.00× |
+| `kfac_s100` (untempered) | 2000 | `1e-3` | 3.9810 ± 0.0640 | 3.9358 / 4.0263 | 235.2 s | 1.41× |
+| **`kfac_s050` (tempered)** | **2000** | **`1e-3`** | **3.7470 ± 0.0096** | **3.7538 / 3.7402** | **242.3 s** | **1.45×** |
+| `adamw` (time-matched) | 3100 | `3e-4` | 3.7712 ± 0.0104 | 3.7639 / 3.7786 | 258.6 s | 1.00× |
+
+**Scaled-up findings:**
+1. **Spectral-zeta tempering (`s=0.5`) becomes decisive at 14.1M width:** while
+   `s=0.5` and `s=1.0` were close at 0.89M byte scale, at 14.1M subword scale
+   untempered `kfac_s100` degrades badly (`3.9810 ± 0.0640`, losing to AdamW on
+   both seeds by +0.075 nats), whereas tempered `kfac_s050` beats AdamW by
+   **−0.1594 nats** (−0.1457 / −0.1730) and beats untempered `kfac_s100` by
+   **−0.2340 nats** (−0.1819 / −0.2860) with razor-low seed variance (`sd=0.0096`).
+2. **Wall-clock win holds at 14.1M even with the LM head skipped:** 2,000-step
+   `kfac_s050` (`242.3 s`, `3.7470`) beats generously time-matched 3,100-step
+   AdamW (`258.6 s`, `3.7712`) on both seeds (**−0.0101 / −0.0384 nats**, mean
+   −0.0243 nats) and in all five noise bins (`t0.0–0.2`: `2.8901` vs `2.9169`)
+   while using **6% less wall-clock time**.
+3. **Iterative-unmasking sampling (`sample_dllm`):** confidence-based
+   continuation and bidirectional infilling run cleanly end-to-end; at 4.1M
+   tokens (`3.75` nats), samples show punctuation, function words, and
+   English-like morphemes rather than fluent prose, confirming that readable
+   generation requires longer multi-epoch/larger-token budgets (~40M–100M
+   tokens).
+
 **dLLM-specific caveats:**
 
 1. This is empirical-loss K-FAC, not full-network predictive Fisher (an
@@ -734,26 +787,35 @@ relative to `s=1.0` at `lr=6e-3` (`0.0151` vs `0.0335`).
 2. `A` averages over all positions while `G` receives nonzero cotangents only
    at masked positions; restricting `A_head` alone hurt conditioning on
    `heldout`, though deeper block-level effects remain unstudied.
-3. No AdaLN-Zero conditioning, BPE/word tokenization, larger-scale width
-   scaling, or iterative-unmasking generation evaluation is included yet;
-   validation measures fixed-mask denoising CE only.
+3. No AdaLN-Zero conditioning, full-50k-vocab multi-100M-token training, or
+   automated generation-quality scoring (e.g. generative perplexity) is
+   included yet; validation measures fixed-mask denoising CE only.
 
 Representative reproduction commands:
 
 ```bash
-# Fast GPU + Newton-Schulz / Cholesky 3-seed valid runs
+# 0.89M byte-level WikiText-2 (fast GPU + Newton-Schulz, 3 seeds)
 .venv/bin/python -m zgng.mlx_fsz.dllm_bench --steps 1000 --seeds 3 \
   --eval_split valid --optimizers kfac_s050 --lr 4e-3 \
   --cov_device gpu --inv_mode auto --out_json fast_valid_s1000_kfac_s050_lr4e-3.json
-.venv/bin/python -m zgng.mlx_fsz.dllm_bench --steps 1000 --seeds 3 \
-  --eval_split valid --optimizers kfac_s100 --lr 6e-3 \
-  --cov_device gpu --inv_mode auto --out_json fast_valid_s1000_kfac_s100_lr6e-3.json
-# Time-matched AdamW control (~39.9 s vs 36.5-38.1 s K-FAC)
 .venv/bin/python -m zgng.mlx_fsz.dllm_bench --steps 1400 --seeds 3 \
   --eval_split valid --optimizers adamw --lr 2e-3 \
   --out_json fast_valid_tm_adamw_lr2e-3_s1400.json
+
+# 14.1M FineWeb-Edu BPE-4k (blocks-only K-FAC, 2 seeds, with iterative unmasking samples)
+.venv/bin/python -m zgng.mlx_fsz.dllm_bench --dataset fineweb_bpe4k \
+  --d_model 384 --n_heads 6 --n_layers 6 --d_ff 1536 --batch_size 16 \
+  --steps 2000 --warmup 100 --seeds 2 --eval_split valid --eval_examples 256 \
+  --max_out_dim 2048 --optimizers kfac_s050 --lr 1e-3 --cov_freq 2 \
+  --ema_decay 0.90 --eig_freq 100 --generate_samples \
+  --out_json fw14m_valid_s2000_kfac_s050_lr1e-3.json
+.venv/bin/python -m zgng.mlx_fsz.dllm_bench --dataset fineweb_bpe4k \
+  --d_model 384 --n_heads 6 --n_layers 6 --d_ff 1536 --batch_size 16 \
+  --steps 3100 --warmup 100 --seeds 2 --eval_split valid --eval_examples 256 \
+  --optimizers adamw --lr 3e-4 --generate_samples \
+  --out_json fw14m_valid_tm_adamw_lr3e-4_s3100.json
 ```
 
-Remaining dLLM controls before stronger claims: AdaLN-Zero time conditioning,
-BPE/word vocabularies, width scaling, longer training horizons, and
-iterative-unmasking generation quality.
+Remaining dLLM controls before stronger claims: AdaLN-Zero / SwiGLU / RMSNorm
+backbones, longer multi-100M-token training to fluent generation, generative
+perplexity metrics, and scaling above 50M–100M parameters.

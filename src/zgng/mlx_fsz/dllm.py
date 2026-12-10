@@ -32,7 +32,8 @@ class MaskedDiffusionLMMLX(nn.Module):
     """
 
     def __init__(self, vocab_size=256, d_model=128, n_heads=4, n_layers=4,
-                 d_ff=512, max_len=128, time_scale=1000.0, use_rope=True):
+                 d_ff=512, max_len=128, time_scale=1000.0, use_rope=True,
+                 tie_embeddings=False):
         super().__init__()
         self.vocab_size = vocab_size
         self.mask_token_id = vocab_size
@@ -42,6 +43,7 @@ class MaskedDiffusionLMMLX(nn.Module):
         self.max_len = max_len
         self.time_scale = float(time_scale)
         self.use_rope = bool(use_rope)
+        self.tie_embeddings = bool(tie_embeddings)
 
         self.tok_emb = nn.Embedding(vocab_size + 1, d_model)
         self.pos_emb = None if self.use_rope else nn.Embedding(max_len, d_model)
@@ -50,7 +52,7 @@ class MaskedDiffusionLMMLX(nn.Module):
         self.blocks = [Block(d_model, n_heads, d_ff, use_rope=self.use_rope)
                        for _ in range(n_layers)]
         self.ln_f = nn.LayerNorm(d_model)
-        self.head = nn.Linear(d_model, vocab_size)
+        self.head = None if self.tie_embeddings else nn.Linear(d_model, vocab_size)
 
     def __call__(self, tokens, timesteps, cap=None, inj=None):
         B, T = tokens.shape
@@ -67,14 +69,19 @@ class MaskedDiffusionLMMLX(nn.Module):
         zero_mask = mx.zeros((T, T), dtype=x.dtype)
         for l, blk in enumerate(self.blocks):
             x = blk(x, zero_mask, cap=cap, inj=inj, prefix=f"b{l}")
-        return _linear(self.head, self.ln_f(x), "head", cap, inj)
+        h = self.ln_f(x)
+        if self.tie_embeddings:
+            return h @ self.tok_emb.weight[:self.vocab_size].T
+        return _linear(self.head, h, "head", cap, inj)
 
     def linear_keys(self):
         keys = []
         for l in range(self.n_layers):
             keys += [f"b{l}.attn.q", f"b{l}.attn.k", f"b{l}.attn.v",
                      f"b{l}.attn.o", f"b{l}.mlp.fc1", f"b{l}.mlp.fc2"]
-        keys += ["time_fc1", "time_fc2", "head"]
+        keys += ["time_fc1", "time_fc2"]
+        if not self.tie_embeddings:
+            keys.append("head")
         return keys
 
     def linear_path(self, key):
@@ -275,3 +282,67 @@ def train_dllm(model, train_data, *, steps, batch_size, seq_len, lr=3e-3,
             print(f"          fixed eval mdlm ce {ev:.4f}", flush=True)
     history["sec_per_step"] = (time.time() - t0) / steps
     return history
+
+
+def sample_dllm(model, *, prompt_tokens=None, init_tokens=None, seq_len=64,
+                num_steps=32, temperature=0.8, top_k=50, seed=0):
+    """Iterative confidence-based unmasking sampler (LLaDA / MDLM style).
+
+    Pass ``init_tokens`` (a 1D sequence containing clean tokens and
+    ``model.mask_token_id`` at masked positions) for arbitrary bidirectional
+    infilling, ``prompt_tokens`` for prefix continuation up to ``seq_len``, or
+    neither for unconditional generation of length ``seq_len``.
+    """
+    rng = np.random.default_rng(seed)
+    mask_id = model.mask_token_id
+    if init_tokens is not None:
+        xt = np.asarray(init_tokens, dtype=np.int32).copy()
+    else:
+        xt = np.full(seq_len, mask_id, dtype=np.int32)
+        if prompt_tokens is not None:
+            p = np.asarray(prompt_tokens, dtype=np.int32)
+            n = min(len(p), seq_len)
+            xt[:n] = p[:n]
+
+    total_masked = int((xt == mask_id).sum())
+    if total_masked == 0:
+        return xt
+
+    for step_idx in range(num_steps, 0, -1):
+        masked_pos = np.flatnonzero(xt == mask_id)
+        if len(masked_pos) == 0:
+            break
+        t_val = mx.array([step_idx / float(num_steps)], dtype=mx.float32)
+        logits = model(mx.array(xt[None, :]), t_val)[0]
+        mx.eval(logits)
+        logits_np = np.asarray(logits, dtype=np.float64)[masked_pos]
+        if temperature <= 0.0:
+            x0_hat = np.argmax(logits_np, axis=-1)
+            shifted = logits_np - logits_np.max(axis=-1, keepdims=True)
+            probs = np.exp(shifted)
+            probs /= probs.sum(axis=-1, keepdims=True)
+            conf = probs[np.arange(len(masked_pos)), x0_hat]
+        else:
+            scaled = logits_np / float(temperature)
+            if top_k is not None and 0 < top_k < scaled.shape[-1]:
+                kth = np.partition(scaled, -top_k, axis=-1)[:, -top_k:-top_k + 1]
+                scaled = np.where(scaled < kth, -np.inf, scaled)
+            scaled -= scaled.max(axis=-1, keepdims=True)
+            probs = np.exp(scaled)
+            probs /= probs.sum(axis=-1, keepdims=True)
+            x0_hat = np.empty(len(masked_pos), dtype=np.int32)
+            conf = np.empty(len(masked_pos), dtype=np.float64)
+            for j in range(len(masked_pos)):
+                tok = int(rng.choice(probs.shape[-1], p=probs[j]))
+                x0_hat[j] = tok
+                conf[j] = probs[j, tok]
+
+        target_rem = 0 if step_idx == 1 else int(
+            round((step_idx - 1) / float(num_steps) * total_masked))
+        n_unmask = max(len(masked_pos) - target_rem, 0)
+        if step_idx == 1:
+            n_unmask = len(masked_pos)
+        if n_unmask > 0:
+            order = np.argsort(-conf)[:n_unmask]
+            xt[masked_pos[order]] = x0_hat[order]
+    return xt

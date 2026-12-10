@@ -54,7 +54,41 @@ from .model import (
     generate,
     init_params,
     make_dummy_g,
+    masked_diffusion_loss,
+    sample_dllm_jax,
 )
+
+
+def _sample_stratified_t(batch_size: int, rng: np.random.Generator, t_min: float = 0.01, t_max: float = 1.0) -> np.ndarray:
+    u = (np.arange(batch_size, dtype=np.float64) + rng.random(batch_size)) / batch_size
+    rng.shuffle(u)
+    return (t_min + (t_max - t_min) * u).astype(np.float32)
+
+
+def _corrupt_dllm_train(
+    x0: np.ndarray, rng: np.random.Generator, mask_id: int, t_min: float = 0.01, t_max: float = 1.0
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    t = _sample_stratified_t(x0.shape[0], rng, t_min=t_min, t_max=t_max)
+    mask = rng.random(x0.shape) < t[:, None]
+    xt = np.where(mask, mask_id, x0).astype(np.int32)
+    return xt, t, mask.astype(np.float32)
+
+
+def _corrupt_dllm_fixed_count(
+    x0: np.ndarray, rng: np.random.Generator, mask_id: int, t_min: float = 0.01, t_max: float = 1.0
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    B, T = x0.shape
+    t = _sample_stratified_t(B, rng, t_min=t_min, t_max=t_max)
+    xt = x0.astype(np.int32).copy()
+    mask = np.zeros((B, T), dtype=np.float32)
+    t_eff = np.empty(B, dtype=np.float32)
+    for b in range(B):
+        k = int(np.clip(round(float(t[b]) * T), 1, T))
+        idx = rng.choice(T, size=k, replace=False)
+        mask[b, idx] = 1.0
+        xt[b, idx] = mask_id
+        t_eff[b] = k / float(T)
+    return xt, t_eff, mask
 
 
 def cosine_lr(step: int, *, base_lr: float, warmup: int, total_steps: int, min_lr_ratio: float = 0.1) -> float:
@@ -200,6 +234,10 @@ def train(
     mesh = Mesh(np.array(devices), ("data",))
     replicated = NamedSharding(mesh, P())
     data_sharding = NamedSharding(mesh, P("data", None))
+    t_sharding = NamedSharding(mesh, P("data"))
+    is_dllm = model_cfg.is_dllm
+    clean_v = model_cfg.effective_clean_vocab
+    mask_id = model_cfg.mask_token_id
 
     use_kfac = optimizer != "adamw"
     if kfac_cfg is None:
@@ -241,39 +279,77 @@ def train(
     tokens_per_step = batch_size * grad_accum * seq_len
     print(
         f"JAX devices={n_dev} ({devices[0].platform}) | params={n_params/1e6:.2f}M | "
-        f"opt={optimizer} | batch={batch_size}x{grad_accum}x{seq_len} ({tokens_per_step:,} tok/step) | remat={remat}",
+        f"obj={'dllm' if is_dllm else 'causal'} | opt={optimizer} | "
+        f"batch={batch_size}x{grad_accum}x{seq_len} ({tokens_per_step:,} tok/step) | remat={remat}",
         flush=True,
     )
 
-    def _loss_no_cov(p, x, y):
-        logits, _ = forward(p, x, model_cfg, dummy_g=None, capture_a=False, remat=remat)
-        return cross_entropy_loss(logits, y)
+    if is_dllm:
+        def _loss_no_cov(p, x0, xt, t, mask):
+            logits, _ = forward(p, xt, model_cfg, timesteps=t, dummy_g=None, capture_a=False, remat=remat)
+            return masked_diffusion_loss(logits, x0, t, mask, clean_v)
 
-    def _loss_with_cov(p, dg, x, y):
-        logits, a_covs = forward(p, x, model_cfg, dummy_g=dg, capture_a=True, remat=remat)
-        return cross_entropy_loss(logits, y), a_covs
+        def _loss_with_cov(p, dg, x0, xt, t, mask):
+            logits, a_covs = forward(p, xt, model_cfg, timesteps=t, dummy_g=dg, capture_a=True, remat=remat)
+            return masked_diffusion_loss(logits, x0, t, mask, clean_v), a_covs
 
-    @jax.jit
-    def microbatch_no_cov(p, x, y):
-        return jax.value_and_grad(_loss_no_cov)(p, x, y)
+        @jax.jit
+        def microbatch_no_cov_dllm(p, x0, xt, t, mask):
+            return jax.value_and_grad(_loss_no_cov)(p, x0, xt, t, mask)
 
-    @jax.jit
-    def microbatch_with_cov_and_ema(p, a_ema, g_ema, a_count, g_count, x, y):
-        dg = make_dummy_g(model_cfg, max_out_dim=kfac_cfg.max_out_dim)
-        (loss, a_covs), (grads, g_covs) = jax.value_and_grad(
-            _loss_with_cov, argnums=(0, 1), has_aux=True
-        )(p, dg, x, y)
-        new_a, new_g, new_ac, new_gc = update_cov_ema(
-            a_ema,
-            g_ema,
-            a_covs,
-            g_covs,
-            a_count,
-            g_count,
-            decay=kfac_cfg.ema_decay,
-            input_only=kfac_cfg.input_only,
-        )
-        return loss, grads, new_a, new_g, new_ac, new_gc
+        @jax.jit
+        def microbatch_with_cov_dllm(p, a_ema, g_ema, a_count, g_count, x0, xt, t, mask):
+            dg = make_dummy_g(model_cfg, max_out_dim=kfac_cfg.max_out_dim)
+            (loss, a_covs), (grads, g_covs) = jax.value_and_grad(
+                _loss_with_cov, argnums=(0, 1), has_aux=True
+            )(p, dg, x0, xt, t, mask)
+            new_a, new_g, new_ac, new_gc = update_cov_ema(
+                a_ema, g_ema, a_covs, g_covs, a_count, g_count,
+                decay=kfac_cfg.ema_decay, input_only=kfac_cfg.input_only,
+            )
+            return loss, grads, new_a, new_g, new_ac, new_gc
+
+        @jax.jit
+        def eval_step_dllm(p, x0, xt, t, mask):
+            logits, _ = forward(p, xt, model_cfg, timesteps=t, dummy_g=None, capture_a=False, remat=False)
+            return masked_diffusion_loss(logits, x0, t, mask, clean_v)
+
+        fixed_val_dllm = None
+        if val_data is not None:
+            val_rng = np.random.default_rng(12345)
+            fixed_val_dllm = []
+            for xb_np, _yb_np in val_data.eval_batches(batch_size, seq_len, max_batches=eval_batches):
+                xt_np, t_np, m_np = _corrupt_dllm_fixed_count(xb_np, val_rng, mask_id)
+                fixed_val_dllm.append((xb_np, xt_np, t_np, m_np))
+    else:
+        def _loss_no_cov(p, x, y):
+            logits, _ = forward(p, x, model_cfg, dummy_g=None, capture_a=False, remat=remat)
+            return cross_entropy_loss(logits, y)
+
+        def _loss_with_cov(p, dg, x, y):
+            logits, a_covs = forward(p, x, model_cfg, dummy_g=dg, capture_a=True, remat=remat)
+            return cross_entropy_loss(logits, y), a_covs
+
+        @jax.jit
+        def microbatch_no_cov(p, x, y):
+            return jax.value_and_grad(_loss_no_cov)(p, x, y)
+
+        @jax.jit
+        def microbatch_with_cov_and_ema(p, a_ema, g_ema, a_count, g_count, x, y):
+            dg = make_dummy_g(model_cfg, max_out_dim=kfac_cfg.max_out_dim)
+            (loss, a_covs), (grads, g_covs) = jax.value_and_grad(
+                _loss_with_cov, argnums=(0, 1), has_aux=True
+            )(p, dg, x, y)
+            new_a, new_g, new_ac, new_gc = update_cov_ema(
+                a_ema, g_ema, a_covs, g_covs, a_count, g_count,
+                decay=kfac_cfg.ema_decay, input_only=kfac_cfg.input_only,
+            )
+            return loss, grads, new_a, new_g, new_ac, new_gc
+
+        @jax.jit
+        def eval_step(p, x, y):
+            logits, _ = forward(p, x, model_cfg, dummy_g=None, capture_a=False, remat=False)
+            return cross_entropy_loss(logits, y)
 
     @jax.jit
     def apply_opt_step(p, grads, st, lr_arr):
@@ -288,11 +364,6 @@ def train(
                 p, grads, st, lr_arr, betas=kfac_cfg.betas, eps=kfac_cfg.adam_eps, weight_decay=weight_decay
             )
         return new_p, new_st, gnorm
-
-    @jax.jit
-    def eval_step(p, x, y):
-        logits, _ = forward(p, x, model_cfg, dummy_g=None, capture_a=False, remat=False)
-        return cross_entropy_loss(logits, y)
 
     os.makedirs(out_dir, exist_ok=True)
     log_path = os.path.join(out_dir, "metrics.jsonl")
@@ -320,15 +391,29 @@ def train(
 
         for micro in range(grad_accum):
             xb_np, yb_np = train_data.sample_batch(batch_size, seq_len, rng)
-            xb = jax.device_put(xb_np, data_sharding)
-            yb = jax.device_put(yb_np, data_sharding)
-            if capture_this_step and micro == 0:
-                lv, gr, new_a, new_g, new_ac, new_gc = microbatch_with_cov_and_ema(
-                    params, opt_state.a_ema, opt_state.g_ema, opt_state.a_count, opt_state.g_count, xb, yb
-                )
-                opt_state = opt_state._replace(a_ema=new_a, g_ema=new_g, a_count=new_ac, g_count=new_gc)
+            if is_dllm:
+                xt_np, t_np, m_np = _corrupt_dllm_train(xb_np, rng, mask_id)
+                x0 = jax.device_put(xb_np, data_sharding)
+                xt = jax.device_put(xt_np, data_sharding)
+                tb = jax.device_put(t_np, t_sharding)
+                mb = jax.device_put(m_np, data_sharding)
+                if capture_this_step and micro == 0:
+                    lv, gr, new_a, new_g, new_ac, new_gc = microbatch_with_cov_dllm(
+                        params, opt_state.a_ema, opt_state.g_ema, opt_state.a_count, opt_state.g_count, x0, xt, tb, mb
+                    )
+                    opt_state = opt_state._replace(a_ema=new_a, g_ema=new_g, a_count=new_ac, g_count=new_gc)
+                else:
+                    lv, gr = microbatch_no_cov_dllm(params, x0, xt, tb, mb)
             else:
-                lv, gr = microbatch_no_cov(params, xb, yb)
+                xb = jax.device_put(xb_np, data_sharding)
+                yb = jax.device_put(yb_np, data_sharding)
+                if capture_this_step and micro == 0:
+                    lv, gr, new_a, new_g, new_ac, new_gc = microbatch_with_cov_and_ema(
+                        params, opt_state.a_ema, opt_state.g_ema, opt_state.a_count, opt_state.g_count, xb, yb
+                    )
+                    opt_state = opt_state._replace(a_ema=new_a, g_ema=new_g, a_count=new_ac, g_count=new_gc)
+                else:
+                    lv, gr = microbatch_no_cov(params, xb, yb)
             if grad_acc is None:
                 loss_acc = lv
                 grad_acc = gr
@@ -405,10 +490,18 @@ def train(
 
         if val_data is not None and (step % eval_every == 0 or step == steps):
             vals = []
-            for xb_np, yb_np in val_data.eval_batches(batch_size, seq_len, max_batches=eval_batches):
-                xb = jax.device_put(xb_np, data_sharding)
-                yb = jax.device_put(yb_np, data_sharding)
-                vals.append(float(jax.device_get(eval_step(params, xb, yb))))
+            if is_dllm:
+                for x0_np, xt_np, t_np, m_np in fixed_val_dllm:
+                    x0 = jax.device_put(x0_np, data_sharding)
+                    xt = jax.device_put(xt_np, data_sharding)
+                    tb = jax.device_put(t_np, t_sharding)
+                    mb = jax.device_put(m_np, data_sharding)
+                    vals.append(float(jax.device_get(eval_step_dllm(params, x0, xt, tb, mb))))
+            else:
+                for xb_np, yb_np in val_data.eval_batches(batch_size, seq_len, max_batches=eval_batches):
+                    xb = jax.device_put(xb_np, data_sharding)
+                    yb = jax.device_put(yb_np, data_sharding)
+                    vals.append(float(jax.device_get(eval_step(params, xb, yb))))
             if vals:
                 ev = float(np.mean(vals))
                 history["eval_loss"].append(ev)
@@ -426,11 +519,19 @@ def train(
 
                     enc = tiktoken.get_encoding("gpt2")
                     prompt_ids = enc.encode_ordinary(sample_prompt)
-                    out_ids = generate(
-                        params, model_cfg, prompt_ids, max_new_tokens=48, temperature=0.8, top_k=40
-                    )
-                    valid_ids = [t for t in out_ids if t < 50257]
-                    print(f"          sample: {enc.decode(valid_ids)!r}", flush=True)
+                    if is_dllm:
+                        out_ids = sample_dllm_jax(
+                            params, model_cfg, prompt_ids=prompt_ids, seq_len=64,
+                            num_steps=32, temperature=0.8, top_k=40, seed=0
+                        )
+                        valid_ids = [t for t in out_ids if t < clean_v]
+                        print(f"          sample: {enc.decode(valid_ids)!r}", flush=True)
+                    else:
+                        out_ids = generate(
+                            params, model_cfg, prompt_ids, max_new_tokens=48, temperature=0.8, top_k=40
+                        )
+                        valid_ids = [t for t in out_ids if t < 50257]
+                        print(f"          sample: {enc.decode(valid_ids)!r}", flush=True)
                 except Exception as exc:
                     print(f"          sample skipped: {exc}", flush=True)
 
@@ -454,6 +555,7 @@ def train(
 def main():
     ap = argparse.ArgumentParser(description="Train a CausalLM with JAX/TPU K-FAC Spectral-Zeta or AdamW")
     ap.add_argument("--preset", default="gpt124m", choices=list(PRESETS.keys()))
+    ap.add_argument("--objective", default="causal", choices=["causal", "dllm"])
     ap.add_argument("--data_dir", required=True, help="Directory containing train.bin (and optional val.bin)")
     ap.add_argument("--out_dir", default="results/jax_fsz_run")
     ap.add_argument("--gcs_dir", default=None, help="Optional gs://bucket/path to mirror checkpoints")
@@ -476,6 +578,7 @@ def main():
     ap.add_argument("--cov_freq", type=int, default=1)
     ap.add_argument("--eig_device", default="device", choices=["cpu", "device"])
     ap.add_argument("--eig_dtype", default="float32", choices=["float32", "float64"])
+    ap.add_argument("--inv_mode", default="auto", choices=["auto", "eigh", "newton_schulz"])
     ap.add_argument("--compute_dtype", default=None, choices=["bfloat16", "float32"])
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--resume", action="store_true")
@@ -492,6 +595,7 @@ def main():
         **{
             **asdict(base_cfg),
             **({"compute_dtype": args.compute_dtype} if args.compute_dtype else {}),
+            "is_dllm": args.objective == "dllm",
         }
     )
     seq_len = args.seq_len or model_cfg.max_len
@@ -511,6 +615,7 @@ def main():
         weight_decay=args.weight_decay,
         eig_device=args.eig_device,
         eig_dtype=args.eig_dtype,
+        inv_mode=args.inv_mode,
     )
 
     train(

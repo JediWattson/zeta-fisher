@@ -28,6 +28,8 @@ from zgng.jax_fsz.model import (
     generate,
     init_params,
     make_dummy_g,
+    masked_diffusion_loss,
+    sample_dllm_jax,
 )
 from zgng.jax_fsz.train import load_checkpoint, save_checkpoint, train
 
@@ -319,3 +321,111 @@ def test_mlx_infer_matches_jax_and_kv_cache(tmp_path):
     cached_last, _ = lm._forward_step(mx.array(toks[:, -1:]), cache)
     mx.eval(cached_last)
     np.testing.assert_allclose(np.asarray(cached_last[0]), mlx_logits[0, -1], atol=2e-3, rtol=2e-3)
+
+
+def test_jax_dllm_bidirectional_vjp_and_sampler():
+    cfg = _tiny_cfg(is_dllm=True)
+    assert cfg.effective_clean_vocab == 63
+    assert cfg.mask_token_id == 63
+    params = init_params(cfg, jax.random.PRNGKey(10))
+    dummy_g = make_dummy_g(cfg)
+    rng = np.random.default_rng(11)
+    x0 = jnp.asarray(rng.integers(0, cfg.effective_clean_vocab, size=(4, 12), dtype=np.int32))
+    t = jnp.asarray([0.2, 0.4, 0.7, 0.9], dtype=jnp.float32)
+    mask = jnp.asarray(rng.random((4, 12)) < np.asarray(t)[:, None], dtype=jnp.float32)
+    xt = jnp.where(mask > 0.5, cfg.mask_token_id, x0)
+
+    # Bidirectional check: changing final token alters position-0 logits
+    logits1, _ = forward(params, xt, cfg, timesteps=t)
+    xt_mod = xt.at[:, -1].set((xt[:, -1] + 5) % cfg.effective_clean_vocab)
+    logits2, _ = forward(params, xt_mod, cfg, timesteps=t)
+    assert float(jnp.max(jnp.abs(logits1[:, 0] - logits2[:, 0]))) > 1e-4
+
+    # Custom VJP preserves exact gradients under masked diffusion loss
+    def loss_plain(p):
+        lg, _ = forward(p, xt, cfg, timesteps=t)
+        return masked_diffusion_loss(lg, x0, t, mask, cfg.effective_clean_vocab)
+
+    def loss_kfac(p, dg):
+        lg, a_c = forward(p, xt, cfg, timesteps=t, dummy_g=dg, capture_a=True)
+        return masked_diffusion_loss(lg, x0, t, mask, cfg.effective_clean_vocab), a_c
+
+    l1, g1 = jax.value_and_grad(loss_plain)(params)
+    (l2, _), (g2, _) = jax.value_and_grad(loss_kfac, argnums=(0, 1), has_aux=True)(params, dummy_g)
+    assert np.allclose(l1, l2, rtol=1e-5, atol=1e-6)
+    for a, b in zip(jax.tree.leaves(g1), jax.tree.leaves(g2)):
+        assert np.allclose(a, b, rtol=1e-4, atol=1e-5)
+
+    # Iterative unmasking continuation & infilling preserve clean tokens
+    cont = sample_dllm_jax(params, cfg, prompt_ids=[1, 2, 3], seq_len=10, num_steps=4, temperature=0.0)
+    assert cont[:3] == [1, 2, 3]
+    assert all(0 <= tok < cfg.effective_clean_vocab for tok in cont)
+    infill = sample_dllm_jax(
+        params, cfg, init_ids=[4, 5, cfg.mask_token_id, cfg.mask_token_id, 6, 7], num_steps=2, temperature=0.8
+    )
+    assert infill[:2] == [4, 5] and infill[-2:] == [6, 7]
+    assert all(0 <= tok < cfg.effective_clean_vocab for tok in infill)
+
+
+def test_jax_newton_schulz_matches_eigh_and_dllm_multidevice_train(tmp_path):
+    cfg = _tiny_cfg(is_dllm=True)
+    params = init_params(cfg, jax.random.PRNGKey(12))
+    dummy_g = make_dummy_g(cfg)
+    rng = np.random.default_rng(13)
+    x0 = jnp.asarray(rng.integers(0, cfg.effective_clean_vocab, size=(4, 12), dtype=np.int32))
+    t = jnp.asarray([0.2, 0.5, 0.7, 0.9], dtype=jnp.float32)
+    mask = jnp.asarray(rng.random((4, 12)) < np.asarray(t)[:, None], dtype=jnp.float32)
+    xt = jnp.where(mask > 0.5, cfg.mask_token_id, x0)
+
+    def fn(p, dg):
+        lg, a_c = forward(p, xt, cfg, timesteps=t, dummy_g=dg, capture_a=True)
+        return masked_diffusion_loss(lg, x0, t, mask, cfg.effective_clean_vocab), a_c
+
+    (_, a_covs), (_, g_covs) = jax.value_and_grad(fn, argnums=(0, 1), has_aux=True)(params, dummy_g)
+    k_eigh = KFACConfig(s=0.5, damping=0.05, damping_mode="relative", eig_device="device", inv_mode="eigh")
+    k_ns = KFACConfig(s=0.5, damping=0.05, damping_mode="relative", eig_device="device", inv_mode="newton_schulz")
+    st = init_kfac_state(params, cfg, k_eigh)
+    a_ema, g_ema, ac, gc = update_cov_ema(st.a_ema, st.g_ema, a_covs, g_covs, st.a_count, st.g_count, decay=0.95)
+    pa_e, pg_e, _ = refresh_preconditioners(a_ema, g_ema, int(ac), int(gc), cfg, k_eigh)
+    pa_n, pg_n, _ = refresh_preconditioners(a_ema, g_ema, int(ac), int(gc), cfg, k_ns)
+    for k in pa_e:
+        assert np.allclose(pa_e[k], pa_n[k], rtol=1e-3, atol=1e-3)
+        assert np.allclose(pg_e[k], pg_n[k], rtol=1e-3, atol=1e-3)
+
+    # 2-device simulated TPU mesh dLLM training with sharded Newton-Schulz
+    env = dict(os.environ, XLA_FLAGS="--xla_force_host_platform_device_count=2")
+    code = f"""
+import numpy as np, jax
+from zgng.jax_fsz.model import ModelConfig
+from zgng.jax_fsz.data import TokenMemmap
+from zgng.jax_fsz.kfac import KFACConfig
+from zgng.jax_fsz.train import train
+
+assert len(jax.devices()) == 2
+arr = np.tile(np.arange(16, dtype=np.uint16), 128)
+p = {str(tmp_path / "t.bin")!r}
+arr.tofile(p)
+cfg = ModelConfig(vocab_size=32, d_model=32, n_layers=1, n_heads=4, d_ff=64, max_len=16, compute_dtype="bfloat16", is_dllm=True)
+h = train(
+    cfg,
+    train_data=TokenMemmap(p),
+    val_data=TokenMemmap(p),
+    optimizer="kfac_s050",
+    steps=4,
+    batch_size=4,
+    grad_accum=2,
+    seq_len=16,
+    lr=1e-2,
+    warmup=1,
+    kfac_cfg=KFACConfig(s=0.5, adaptive=False, eig_freq=2, eig_device="device", inv_mode="newton_schulz"),
+    out_dir={str(tmp_path / "out_dllm")!r},
+    log_every=2,
+    eval_every=4,
+    eval_batches=2,
+    ckpt_every=0,
+    sample_prompt=None,
+)
+assert len(h["loss"]) >= 2 and np.isfinite(h["loss"][-1]) and np.isfinite(h["eval_loss"][-1])
+"""
+    res = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True)
+    assert res.returncode == 0, f"stderr:\n{res.stderr}\nstdout:\n{res.stdout}"
