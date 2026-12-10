@@ -9,11 +9,15 @@ import mlx.utils
 
 from zgng.mlx_fsz.dllm import (
     MaskedDiffusionLMMLX,
+    compute_dllm_expert_fisher,
     corrupt_tokens,
     corrupt_tokens_fixed_count,
+    effective_rank_summary,
     evaluate_dllm_binned,
     fixed_eval_batch,
+    gram_collision_penalty,
     masked_diffusion_loss,
+    participation_ratio_psd,
     sample_dllm,
     sample_dllm_batch,
     sample_timesteps,
@@ -311,3 +315,68 @@ def test_sample_dllm_unconditional_continuation_and_infilling():
     assert np.array_equal(infilled[:2], [1, 2])
     assert np.array_equal(infilled[-2:], [5, 6])
     assert np.all((infilled >= 0) & (infilled < model.vocab_size))
+
+
+def test_participation_ratio_and_gram_collision_penalty():
+    assert participation_ratio_psd(np.eye(16)) == pytest.approx(16.0)
+    v = np.arange(1, 9, dtype=np.float64)[:, None]
+    assert participation_ratio_psd(v @ v.T) == pytest.approx(1.0)
+
+    model = tiny_model()
+    pen = gram_collision_penalty(model)
+    mx.eval(pen)
+    assert float(pen) >= 1.0
+    summary = effective_rank_summary(model)
+    assert 0.0 < summary["weight_rank_frac"] <= 1.0
+
+
+def test_swiglu_adaln_capture_preserves_gradients_and_shares_a():
+    mx.random.seed(0)
+    model = MaskedDiffusionLMMLX(vocab_size=64, d_model=32, n_heads=4,
+                                 n_layers=2, d_ff=48, mlp_type="swiglu",
+                                 use_adaln=True)
+    x0, xt, t, mask = batch()
+    cap = {}
+    l_cap, g_cap = nn.value_and_grad(
+        model, lambda m: (cap.clear(), masked_diffusion_loss(m, x0, xt, t, mask, cap=cap))[1]
+    )(model)
+    l_plain, g_plain = nn.value_and_grad(
+        model, lambda m: masked_diffusion_loss(m, x0, xt, t, mask)
+    )(model)
+    mx.eval(l_cap, g_cap, l_plain, g_plain)
+    assert float(mx.abs(l_cap - l_plain)) < 1e-6
+    cmap = dict(mlx.utils.tree_flatten(g_cap))
+    pmap = dict(mlx.utils.tree_flatten(g_plain))
+    for k in cmap:
+        assert float(mx.abs(cmap[k] - pmap[k]).max()) < 1e-5
+
+    kfac = KFACZetaMLX(model, s=0.5, adaptive=False, eig_freq=1, cov_device="gpu")
+    covs = kfac.process_step(cap, 1, lazy=True)
+    mx.eval(*covs)
+    # gate and up share identical input A buffer
+    assert kfac.state["b0.mlp.gate"]["A"] is kfac.state["b0.mlp.up"]["A"]
+    rs = effective_rank_summary(model, kfac=kfac)
+    assert rs["act_rank_frac"] > 0.0 and rs["grad_rank_frac"] > 0.0
+
+
+def test_fisher_schur_sparse_moe_dllm_and_kfac_smoke():
+    mx.random.seed(1)
+    model = MaskedDiffusionLMMLX(vocab_size=64, d_model=32, n_heads=4,
+                                 n_layers=2, d_ff=24, mlp_type="swiglu",
+                                 use_adaln=True, n_experts=4, top_k=2)
+    rng = np.random.default_rng(2)
+    data = rng.integers(0, 64, size=2048, dtype=np.uint8)
+    _, xt, t, mask = sample_dllm_batch(data, 4, 16, rng, mask_token_id=64)
+    F_all, C_all, S_all = compute_dllm_expert_fisher(model, xt, t, mask, mc_samples=1, batch_size=4)
+    assert F_all.shape == (2, 4, 4)
+    assert np.allclose(np.diag(C_all[0]), 0.0)
+    assert np.allclose(S_all.sum(axis=1), 1.0, atol=1e-5)
+
+    kfac = KFACZetaMLX(model, s=0.5, adaptive=False, eig_freq=1, cov_device="gpu")
+    hist = train_dllm(model, data, steps=2, batch_size=4, seq_len=16, lr=1e-4,
+                      warmup=1, log_every=1, weight_decay=0.0,
+                      optimizer_name="kfac_zeta", kfac=kfac,
+                      moe_mode="fisher_schur", fisher_freq=1, gram_reg_coef=1e-3)
+    assert len(hist["loss"]) == 2
+    assert all(np.isfinite(hist["loss"]))
+    assert hist["moe_fisher_stats"] is not None

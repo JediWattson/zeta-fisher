@@ -140,11 +140,19 @@ case "$cmd" in
     ;;
 
   prep-fineweb3b)
+    gcs_data="${GCS_DATA_DIR:-gs://arcis-481613-zgng-runs/data/fineweb_3b}"
     gcloud compute tpus tpu-vm ssh "$TPU_NAME" \
-      --project="$PROJECT" --zone="$ZONE" --command='
+      --project="$PROJECT" --zone="$ZONE" --command="
         cd ~/zeta-fisher
-        python3 -m zgng.jax_fsz.data --dataset fineweb_edu --out_dir data/fineweb_3b --max_tokens 3000000000
-      '
+        if gsutil -q stat '${gcs_data}/train.bin' 2>/dev/null; then
+          echo 'Restoring cached fineweb_3b from ${gcs_data}...'
+          mkdir -p data/fineweb_3b
+          gsutil -q -m cp '${gcs_data}/*' data/fineweb_3b/
+        else
+          python3 -m zgng.jax_fsz.data --dataset fineweb_edu --out_dir data/fineweb_3b --max_tokens 3000000000
+          gsutil -q -m cp data/fineweb_3b/train.bin data/fineweb_3b/val.bin '${gcs_data}/'
+        fi
+      "
     ;;
 
   train-dllm305m)
@@ -161,10 +169,10 @@ case "$cmd" in
           --data_dir data/fineweb_3b \
           --out_dir results/dllm305m_3b_${opt} \
           --optimizer ${opt} \
-          --batch_size 32 --grad_accum 4 --seq_len 1024 \
+          --batch_size 16 --grad_accum 8 --seq_len 1024 \
           --steps ${steps} --lr ${lr} --warmup 400 \
           --eig_freq 100 --cov_freq 1 --eig_device device --eig_dtype float32 --inv_mode auto \
-          --log_every 50 --eval_every 1000 --ckpt_every 2000 --in_memory_data \
+          --log_every 50 --eval_every 1000 --ckpt_every 1000 --in_memory_data \
           --sample_prompt 'The history of science shows that' \
           --resume $gcs_flag
       "

@@ -816,6 +816,52 @@ Representative reproduction commands:
   --out_json fw14m_valid_tm_adamw_lr3e-4_s3100.json
 ```
 
-Remaining dLLM controls before stronger claims: AdaLN-Zero / SwiGLU / RMSNorm
-backbones, longer multi-100M-token training to fluent generation, generative
-perplexity metrics, and scaling above 50M–100M parameters.
+#### Capacity-packing ablations: effective manifold rank ($d_{\text{eff}}$), SwiGLU + AdaLN-Zero, and Fisher-Schur Sparse MoE
+
+To test whether explicit architectural capacity-packing add-ons beat the plain
+RoPE + GELU + `kfac_s050` dLLM under matched active FLOPs (and to measure the
+Cauchy–Schwarz participation ratio $d_{\text{eff}}(W W^T) = \|W\|_F^4 /
+\|W W^T\|_F^2$ across layers), we added `SwiGLUMLP`, `use_adaln=True`
+(identity-centered AdaLN-Zero modulation), `SparseMoEMLP` (`switch` vs
+predictive-KL `fisher_schur` routing with per-expert K-FAC), and
+`effective_rank_summary` / `gram_collision_penalty` to `src/zgng/mlx_fsz/dllm.py`,
+then ran a 6-arm 2-seed benchmark on FineWeb-Edu BPE-4k (`d_model=256`,
+4 heads, 4 layers, `B=16, T=128`, `max_out_dim=2048`, `cov_freq=2, eig_freq=50`,
+LRs tuned on `heldout`).
+
+| Arm (`valid`, 2 seeds, matched active MLP FLOPs) | Steps | LR | Params | `valid` CE (mean ± sd) | Wall time | `w_rank` ($d_{\text{eff}}/d$) |
+|---|---:|---:|---:|---:|---:|---:|
+| `dense_gelu` + `adamw` | 1000 | `6e-4` | 5.4M | 4.1864 ± 0.0047 | 36.1 s | 0.402 |
+| **`dense_gelu` + `kfac_s050`** | **1000** | **`2e-3`** | **5.4M** | **3.8937 ± 0.0104** | **49.0 s** | **0.343** |
+| `dense_swiglu_adaln` + `kfac_s050` (`d_ff=672`) | 1000 | `2e-3` | 7.1M | 4.0192 ± 0.0414 | 51.3 s | 0.396 |
+| `moe_switch` + `swiglu_adaln` (`4×336`, top-2) | 1000 | `1e-3` | 9.1M | 3.9211 ± 0.0015 | 74.2 s | 0.478 |
+| `moe_fisher_schur` + `swiglu_adaln` (`4×336`, top-2) | 1000 | `1e-3` | 9.1M | 3.9366 ± 0.0292 | 76.7 s | 0.478 |
+| **`dense_gelu` + `kfac_s050` (time-matched to MoE)** | **1550** | **`2e-3`** | **5.4M** | **3.7377 ± 0.0032** | **76.8 s** | **0.366** |
+
+Key findings from the controlled ablation:
+1. **`kfac_s050` prevents high-LR weight-rank collapse (#3):** on `heldout` at
+   matched LRs (`1e-3` / `2e-3`), `adamw` suffers severe low-rank collapse
+   (`w_rank = 0.253` / `0.145`), whereas `kfac_s050` preserves **1.8×–2.3×
+   higher effective weight rank** (`0.447` / `0.333`) while beating tuned
+   AdamW by **−0.293 nats** on `valid` (`3.8937` vs `4.1864`). Pushing `w_rank`
+   even higher via an explicit `gram_collision_penalty` (`1e-3`) raised
+   `w_rank` (`0.333 → 0.426`) without improving `dense_gelu` loss (`3.930 →
+   3.961`), showing that helpful task anisotropy should not be over-flattened.
+2. **SwiGLU + AdaLN-Zero regresses under K-FAC at iso-FLOP (#2 — negative):**
+   isolated `heldout` checks showed both zero-init `ada_lin` (sitting on the
+   unpreconditioned AdamW fallback, `+0.11` nats) and narrower `d_ff=672`
+   multiplicative SwiGLU (`+0.095` nats) trail clean `dense_gelu + kfac_s050`
+   at 1,000 steps.
+3. **Sparse MoE rescues SwiGLU + AdaLN (`4.019 → 3.921`), but plain
+   `dense_gelu + kfac_s050` still wins both matched-step (`3.894`) and
+   time-matched (`3.738` in `76.8 s`) (#1 — negative vs dense K-FAC):**
+   interestingly, per-expert K-FAC (`G_e` conditioned only on expert $e$'s
+   routed tokens) already keeps expert Fisher collision low (`offdiag_ratio ≈
+   0.104`, `eff_unique_experts ≈ 3.14` of 4 on `moe_switch`), making the extra
+   predictive-KL `fisher_schur` penalty redundant here (`3.937` vs `3.921`).
+
+Remaining dLLM controls before stronger claims: full multi-billion-token TPU
+convergence (124M 500M-token pilot reached `4.2106` valid CE / `11.52` low-noise
+PPL at `186.7k tok/s` with `0.58 s` sharded Newton-Schulz refreshes; 305.3M run
+in progress at `~76.5k tok/s`, `3.9258` valid CE by 918M tokens), predictor-corrector
+remasking inference, and verifiable RLVR reasoning.

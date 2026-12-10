@@ -166,7 +166,19 @@ def save_checkpoint(
         json.dump(meta_out, f, indent=2)
     if gcs_dir:
         dest = gcs_dir.rstrip("/")
-        subprocess.run(["gsutil", "-q", "cp", ckpt_path, latest_path, f"{dest}/"], check=False)
+        # Upload checkpoint first, then latest.json pointer so preemption mid-copy never corrupts latest.json
+        cp_ckpt = subprocess.run(["gsutil", "-q", "cp", ckpt_path, f"{dest}/"], check=False)
+        if cp_ckpt.returncode == 0:
+            subprocess.run(["gsutil", "-q", "cp", latest_path, f"{dest}/"], check=False)
+            if keep_last > 0:
+                ls_res = subprocess.run(
+                    ["gsutil", "ls", f"{dest}/ckpt_step_*.npz"],
+                    capture_output=True, text=True, check=False,
+                )
+                if ls_res.returncode == 0:
+                    remote_ckpts = sorted(line.strip() for line in ls_res.stdout.splitlines() if line.strip())
+                    for old_uri in remote_ckpts[:-keep_last]:
+                        subprocess.run(["gsutil", "-q", "rm", old_uri], check=False)
     if keep_last > 0:
         existing = sorted(
             fn for fn in os.listdir(out_dir) if fn.startswith("ckpt_step_") and fn.endswith(".npz")
