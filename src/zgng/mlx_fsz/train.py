@@ -56,14 +56,14 @@ def kfac_step_update(model, kfac, loss, grads, cap, step, cur_lr, weight_decay):
             cov_arrays = []
         dirs = kfac.precondition(model, grads, cur_lr, step)
         apply_directions(model, dirs, cur_lr, weight_decay)
-        mx.eval(loss, model.parameters(), kfac.adam_m, kfac.adam_v, *cov_arrays)
+        mx.eval(loss, model.parameters(), kfac.adam_m, kfac.adam_v, kfac.polar_buf, *cov_arrays)
     else:
         mx.eval(loss, grads)
         kfac.process_step(cap, step)
         cap.clear()
         dirs = kfac.precondition(model, grads, cur_lr, step)
         apply_directions(model, dirs, cur_lr, weight_decay)
-        mx.eval(model.parameters(), kfac.adam_m, kfac.adam_v)
+        mx.eval(model.parameters(), kfac.adam_m, kfac.adam_v, kfac.polar_buf)
 
 
 def train_lm(model, train_data, *, steps, batch_size, seq_len, lr=3e-3,

@@ -380,3 +380,53 @@ def test_fisher_schur_sparse_moe_dllm_and_kfac_smoke():
     assert len(hist["loss"]) == 2
     assert all(np.isfinite(hist["loss"]))
     assert hist["moe_fisher_stats"] is not None
+
+
+def test_muon_and_shampoo_math_and_training_smoke():
+    from zgng.mlx_fsz.optimizers import (
+        MuonMLX,
+        ShampooMLX,
+        _newton_schulz_polar5,
+        _ns_inv_fourth,
+    )
+
+    # 1. Newton-Schulz polar5 yields a nearly semi-orthogonal matrix (X X^T ≈ I)
+    rng = np.random.default_rng(0)
+    g = mx.array(rng.standard_normal((16, 32)).astype(np.float32))
+    orth = _newton_schulz_polar5(g)
+    mx.eval(orth)
+    o_np = np.asarray(orth, dtype=np.float64)
+    # Quintic NS5 maps singular values into ~[0.7, 1.2], tightly clustered around 1
+    sv = np.linalg.svd(o_np, compute_uv=False)
+    assert sv.min() > 0.6 and sv.max() < 1.3
+
+    # 2. _ns_inv_fourth matches exact float64 eigh M^{-1/4}
+    X = rng.standard_normal((32, 16)).astype(np.float64)
+    M64 = (X.T @ X) / 32.0 + 0.1 * np.eye(16)
+    M64 = M64 / (np.trace(M64) / 16.0)
+    eig, q = np.linalg.eigh(M64)
+    ref = (q * (eig ** -0.25)[None, :]) @ q.T
+    got = _ns_inv_fourth(mx.array(M64.astype(np.float32)), iters=12)
+    mx.eval(got)
+    assert np.linalg.norm(np.asarray(got) - ref) / np.linalg.norm(ref) < 2e-2
+
+    # 3. End-to-end 2-step smoke for both Muon and Shampoo
+    data = rng.integers(0, 64, size=2048, dtype=np.uint8)
+    for opt_name, cls in (("muon", MuonMLX), ("shampoo", ShampooMLX)):
+        m = tiny_model()
+        po = cls(m, **({"eig_freq": 1, "cov_freq": 1} if opt_name == "shampoo" else {}))
+        hist = train_dllm(m, data, steps=2, batch_size=4, seq_len=16, lr=1e-3,
+                          warmup=1, log_every=1, weight_decay=0.0,
+                          optimizer_name=opt_name, precond_opt=po)
+        assert len(hist["loss"]) == 2
+        assert all(np.isfinite(hist["loss"]))
+
+    # 4. Polar-KFAC (NS5(G^{-1/2} M A^{-1/2})) smoke
+    m_pk = tiny_model()
+    kfac_p = KFACZetaMLX(m_pk, s=0.5, adaptive=False, eig_freq=1, cov_device="gpu",
+                         polar_orth=True)
+    hist_p = train_dllm(m_pk, data, steps=2, batch_size=4, seq_len=16, lr=1e-3,
+                        warmup=1, log_every=1, weight_decay=0.0,
+                        optimizer_name="kfac_zeta", kfac=kfac_p)
+    assert len(hist_p["loss"]) == 2
+    assert all(np.isfinite(hist_p["loss"]))

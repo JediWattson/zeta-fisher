@@ -469,3 +469,33 @@ def test_mlx_diffusion_lm_parity_and_sft_batching(tmp_path):
     mx.eval(lv, gr, cov_cap)
     assert np.isfinite(float(lv.item()))
     assert "G:b0.q" in cov_cap and "A:b0.qkv" in cov_cap
+
+
+def test_jax_muon_and_kfac_polar_smoke(tmp_path):
+    arr = np.tile(np.arange(16, dtype=np.uint16), 128)
+    p = str(tmp_path / "t.bin")
+    arr.tofile(p)
+    cfg = _tiny_cfg(is_dllm=True, vocab_size=32, max_len=16)
+    for opt_name in ("muon", "kfac_polar_s050"):
+        kcfg = KFACConfig(
+            s=0.5, adaptive=False, polar_orth=(opt_name == "kfac_polar_s050"),
+            eig_freq=2, eig_device="device", inv_mode="newton_schulz",
+        )
+        h = train(
+            cfg,
+            train_data=TokenMemmap(p),
+            optimizer=opt_name,
+            steps=4,
+            batch_size=4,
+            grad_accum=1,
+            seq_len=16,
+            lr=4e-3,
+            warmup=1,
+            kfac_cfg=kcfg,
+            out_dir=str(tmp_path / f"out_{opt_name}"),
+            log_every=2,
+            eval_every=999,
+            ckpt_every=0,
+            sample_prompt=None,
+        )
+        assert len(h["loss"]) >= 2 and np.isfinite(h["loss"][-1])

@@ -75,6 +75,23 @@ def _ns_inv_sqrt(mat, iters=12):
     return z / mx.sqrt(norm)
 
 
+def _ns_polar5(g):
+    """5-step quintic Newton-Schulz polar orthogonalization (NS5(G) ≈ U V^T)."""
+    a, b, c = 3.4445, -4.7750, 2.0315
+    x = g.astype(mx.float32)
+    transposed = x.shape[0] > x.shape[1]
+    if transposed:
+        x = x.T
+    x = x / (mx.sqrt(mx.sum(x * x)) + 1e-7)
+    for _ in range(5):
+        aa = x @ x.T
+        bb = b * aa + c * (aa @ aa)
+        x = a * x + bb @ x
+    if transposed:
+        x = x.T
+    return x
+
+
 def _output_cotangent_covariance(g):
     """Mean per-token unscaled cotangent outer product, computed on device."""
     flat = g.reshape(-1, g.shape[-1])
@@ -97,7 +114,8 @@ class KFACZetaMLX:
                  min_s=0.35, max_s=1.0, damping=0.05, damping_mode="relative",
                  ema_decay=0.95, eig_freq=25, cov_freq=1, betas=(0.9, 0.999),
                  adam_eps=1e-8, max_out_dim=4096, input_only=False,
-                 cov_device="cpu", eig_dtype="float64", inv_mode="auto"):
+                 cov_device="cpu", eig_dtype="float64", inv_mode="auto",
+                 polar_orth=False, polar_momentum=0.95, polar_rms_scale=0.2):
         if damping_mode not in ("relative", "absolute"):
             raise ValueError(f"unknown damping_mode: {damping_mode}")
         if cov_device not in ("cpu", "gpu"):
@@ -142,6 +160,11 @@ class KFACZetaMLX:
         self.adam_eps = adam_eps
         self.cov_device = cov_device
         self.inv_mode = inv_mode
+        self.polar_orth = bool(polar_orth)
+        self.polar_momentum = float(polar_momentum)
+        self.polar_rms_scale = float(polar_rms_scale)
+        self.polar_buf = {}
+        self._tracked_wkeys = {wkey: k for k, wkey, _ in self._param_keys}
         if eig_dtype not in ("float32", "float64"):
             raise ValueError(f"unknown eig_dtype: {eig_dtype}")
         self.eig_dtype = np.float32 if eig_dtype == "float32" else np.float64
@@ -436,6 +459,43 @@ class KFACZetaMLX:
 
         flat = mlx.utils.tree_flatten(grads)
         gmap = dict(flat)
+        if self.polar_orth:
+            out_map = {}
+            svals = []
+            mom = self.polar_momentum
+            for path, g in flat:
+                k = self._tracked_wkeys.get(path)
+                if k is not None:
+                    buf = self.polar_buf.get(path)
+                    buf = g if buf is None else mom * buf + g
+                    self.polar_buf[path] = buf
+                    u = g + mom * buf
+                    st = self.state[k]
+                    if st["P_a"] is not None:
+                        pa_w = st["P_a"][:-1, :-1]
+                        z = (u @ pa_w) if st["P_g"] is None else (st["P_g"] @ u @ pa_w)
+                        svals.append(st["s"])
+                    else:
+                        z = u
+                    orth = _ns_polar5(z)
+                    scale = self.polar_rms_scale * (max(g.shape[0], g.shape[1]) ** 0.5)
+                    out_map[path] = orth * scale
+                else:
+                    m = self.adam_m.get(path)
+                    v = self.adam_v.get(path)
+                    if m is None:
+                        m = mx.zeros_like(g)
+                        v = mx.zeros_like(g)
+                    m = self.b1 * m + (1 - self.b1) * g
+                    v = self.b2 * v + (1 - self.b2) * (g * g)
+                    self.adam_m[path] = m
+                    self.adam_v[path] = v
+                    out_map[path] = (m / bc1) / (mx.sqrt(v / bc2) + self.adam_eps)
+            self.last_stats = {"s_mean": float(np.mean(svals)) if svals else self.s,
+                               "s_min": float(np.min(svals)) if svals else self.s,
+                               "s_max": float(np.max(svals)) if svals else self.s}
+            return mlx.utils.tree_unflatten([(path, out_map[path]) for path, _ in flat])
+
         # Adam moments for every parameter (grafting + fallback)
         adam_dirs = {}
         for path, g in flat:

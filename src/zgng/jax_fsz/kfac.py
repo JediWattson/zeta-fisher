@@ -56,6 +56,9 @@ class KFACConfig:
     eig_device: str = "device"
     eig_dtype: str = "float32"
     inv_mode: str = "auto"  # "auto" | "eigh" | "newton_schulz"
+    polar_orth: bool = False
+    polar_momentum: float = 0.95
+    polar_rms_scale: float = 0.2
     cpu_workers: int = 0  # 0 = auto
 
 
@@ -605,6 +608,91 @@ def refresh_preconditioners(
     return p_a, p_g, stats
 
 
+def _ns_polar5_jax(g: jax.Array) -> jax.Array:
+    """5-step quintic Newton-Schulz polar orthogonalization (NS5(G) ≈ U V^T)."""
+    a, b, c = 3.4445, -4.7750, 2.0315
+    x = g.astype(jnp.float32)
+    transposed = x.shape[0] > x.shape[1]
+    if transposed:
+        x = x.T
+    x = x / (jnp.sqrt(jnp.sum(x * x)) + 1e-7)
+
+    def _step(_, x_):
+        aa = jnp.matmul(x_, x_.T, precision=jax.lax.Precision.HIGH)
+        bb = b * aa + c * jnp.matmul(aa, aa, precision=jax.lax.Precision.HIGH)
+        return a * x_ + jnp.matmul(bb, x_, precision=jax.lax.Precision.HIGH)
+
+    x = jax.lax.fori_loop(0, 5, _step, x)
+    return x.T if transposed else x
+
+
+def apply_muon_step(
+    params: dict[str, Any],
+    grads: dict[str, Any],
+    state: AdamWState,
+    lr: jax.Array,
+    model_cfg: ModelConfig,
+    *,
+    momentum: float = 0.95,
+    rms_scale: float = 0.2,
+    betas: tuple[float, float] = (0.9, 0.999),
+    eps: float = 1e-8,
+    weight_decay: float = 0.1,
+    max_out_dim: int = 4096,
+) -> tuple[dict[str, Any], AdamWState]:
+    """Moonlight-scaled Muon on tracked block weights + 2D-WD AdamW fallback."""
+    b1, b2 = betas
+    step = state.step + 1
+    step_f = step.astype(jnp.float32)
+    bc1 = 1.0 - (b1 ** step_f)
+    bc2 = 1.0 - (b2 ** step_f)
+    projs = set(tracked_projs(model_cfg, max_out_dim=max_out_dim))
+
+    def _update_leaf(p, d):
+        if p.ndim >= 2 and weight_decay > 0.0:
+            p = p * (1.0 - lr * weight_decay)
+        return p - lr * d
+
+    new_blocks, new_m_blocks, new_v_blocks = [], [], []
+    for l, blk in enumerate(params["blocks"]):
+        nb, nm, nv = {}, {}, {}
+        for name, p in blk.items():
+            g = grads["blocks"][l][name]
+            m_prev = state.m["blocks"][l][name]
+            v_prev = state.v["blocks"][l][name]
+            if name in projs:
+                m_new = momentum * m_prev + g
+                u = g + momentum * m_new
+                orth = _ns_polar5_jax(u)
+                d = orth * (rms_scale * math.sqrt(max(p.shape[0], p.shape[1])))
+                nm[name] = m_new
+                nv[name] = v_prev
+            else:
+                m_new = b1 * m_prev + (1.0 - b1) * g
+                v_new = b2 * v_prev + (1.0 - b2) * (g * g)
+                d = (m_new / bc1) / (jnp.sqrt(v_new / bc2) + eps)
+                nm[name] = m_new
+                nv[name] = v_new
+            nb[name] = _update_leaf(p, d)
+        new_blocks.append(nb)
+        new_m_blocks.append(nm)
+        new_v_blocks.append(nv)
+
+    new_params, new_m, new_v = {}, {}, {}
+    for k, p in params.items():
+        if k == "blocks":
+            new_params[k], new_m[k], new_v[k] = new_blocks, new_m_blocks, new_v_blocks
+        else:
+            g = grads[k]
+            m_new = b1 * state.m[k] + (1.0 - b1) * g
+            v_new = b2 * state.v[k] + (1.0 - b2) * (g * g)
+            d = (m_new / bc1) / (jnp.sqrt(v_new / bc2) + eps)
+            new_params[k] = _update_leaf(p, d)
+            new_m[k] = m_new
+            new_v[k] = v_new
+    return new_params, AdamWState(step=step, m=new_m, v=new_v)
+
+
 def apply_kfac_step(
     params: dict[str, Any],
     grads: dict[str, Any],
@@ -613,12 +701,73 @@ def apply_kfac_step(
     model_cfg: ModelConfig,
     kfac_cfg: KFACConfig,
 ) -> tuple[dict[str, Any], KFACState]:
-    """Pure jittable Adam-grafted K-FAC parameter update (2D-only decoupled WD)."""
+    """Pure jittable Adam-grafted or Polar-orthogonalized K-FAC update (2D-only WD)."""
     b1, b2 = kfac_cfg.betas
     step = state.step + 1
     step_f = step.astype(jnp.float32)
     bc1 = 1.0 - (b1 ** step_f)
     bc2 = 1.0 - (b2 ** step_f)
+    projs = set(tracked_projs(model_cfg, max_out_dim=kfac_cfg.max_out_dim))
+
+    def _update_leaf(p, d):
+        if p.ndim >= 2 and kfac_cfg.weight_decay > 0.0:
+            p = p * (1.0 - lr * kfac_cfg.weight_decay)
+        return p - lr * d
+
+    if kfac_cfg.polar_orth:
+        mom = kfac_cfg.polar_momentum
+        rms = kfac_cfg.polar_rms_scale
+        new_blocks, new_m_blocks, new_v_blocks = [], [], []
+        for l, blk in enumerate(params["blocks"]):
+            nb, nm, nv = {}, {}, {}
+            for name, p in blk.items():
+                g = grads["blocks"][l][name]
+                m_prev = state.adam_m["blocks"][l][name]
+                v_prev = state.adam_v["blocks"][l][name]
+                if name in projs:
+                    key = f"b{l}.{name}"
+                    m_new = mom * m_prev + g
+                    u = g + mom * m_new
+                    pa = state.p_a[key]
+                    if kfac_cfg.input_only:
+                        z = jnp.matmul(u, pa, precision=jax.lax.Precision.HIGH)
+                    else:
+                        pg = state.p_g[key]
+                        z = jnp.matmul(
+                            jnp.matmul(pg, u, precision=jax.lax.Precision.HIGH),
+                            pa,
+                            precision=jax.lax.Precision.HIGH,
+                        )
+                    orth = _ns_polar5_jax(z)
+                    ok = jnp.all(jnp.isfinite(orth))
+                    fallback = _ns_polar5_jax(u)
+                    d = jnp.where(ok, orth, fallback) * (rms * math.sqrt(max(p.shape[0], p.shape[1])))
+                    nm[name] = m_new
+                    nv[name] = v_prev
+                else:
+                    m_new = b1 * m_prev + (1.0 - b1) * g
+                    v_new = b2 * v_prev + (1.0 - b2) * (g * g)
+                    d = (m_new / bc1) / (jnp.sqrt(v_new / bc2) + kfac_cfg.adam_eps)
+                    nm[name] = m_new
+                    nv[name] = v_new
+                nb[name] = _update_leaf(p, d)
+            new_blocks.append(nb)
+            new_m_blocks.append(nm)
+            new_v_blocks.append(nv)
+
+        new_params, new_m, new_v = {}, {}, {}
+        for k, p in params.items():
+            if k == "blocks":
+                new_params[k], new_m[k], new_v[k] = new_blocks, new_m_blocks, new_v_blocks
+            else:
+                g = grads[k]
+                m_new = b1 * state.adam_m[k] + (1.0 - b1) * g
+                v_new = b2 * state.adam_v[k] + (1.0 - b2) * (g * g)
+                d = (m_new / bc1) / (jnp.sqrt(v_new / bc2) + kfac_cfg.adam_eps)
+                new_params[k] = _update_leaf(p, d)
+                new_m[k] = m_new
+                new_v[k] = v_new
+        return new_params, state._replace(step=step, adam_m=new_m, adam_v=new_v)
 
     adam_m = jax.tree.map(lambda m_, g: b1 * m_ + (1.0 - b1) * g, state.adam_m, grads)
     adam_v = jax.tree.map(lambda v_, g: b2 * v_ + (1.0 - b2) * (g * g), state.adam_v, grads)
@@ -627,12 +776,6 @@ def apply_kfac_step(
         return (m_ / bc1) / (jnp.sqrt(v_ / bc2) + kfac_cfg.adam_eps)
 
     adam_dirs = jax.tree.map(_adam_dir, adam_m, adam_v)
-    projs = set(tracked_projs(model_cfg, max_out_dim=kfac_cfg.max_out_dim))
-
-    def _update_leaf(p, d):
-        if p.ndim >= 2 and kfac_cfg.weight_decay > 0.0:
-            p = p * (1.0 - lr * kfac_cfg.weight_decay)
-        return p - lr * d
 
     new_blocks = []
     for l, blk in enumerate(params["blocks"]):

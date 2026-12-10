@@ -19,7 +19,7 @@ import numpy as np
 from .diffusion import timestep_embedding
 from .kfac import param_path
 from .model import FSZAttention, MLP, _linear
-from .train import _AdamW2D, kfac_step_update, make_lr_schedule
+from .train import _AdamW2D, apply_directions, kfac_step_update, make_lr_schedule
 
 
 class SwiGLUMLP(nn.Module):
@@ -535,17 +535,18 @@ def compute_dllm_expert_fisher(model, xt_cal, t_cal, mask_cal, *,
 def train_dllm(model, train_data, *, steps, batch_size, seq_len, lr=3e-3,
                weight_decay=0.1, warmup=100, clip_norm=1.0, seed=0,
                optimizer_name="adamw", log_every=100, eval_data=None,
-               eval_every=500, eval_examples=64, kfac=None, t_min=0.01,
-               t_max=1.0, gram_reg_coef=0.0, moe_mode="fisher_schur",
-               aux_coef=0.01, decorr_coef=0.05, fisher_freq=50,
-               bias_step=0.02):
-    """Train masked-diffusion LM with AdamW or K-FAC (+ optional Fisher-Schur MoE & Gram reg)."""
+               eval_every=500, eval_examples=64, kfac=None, precond_opt=None,
+               t_min=0.01, t_max=1.0, gram_reg_coef=0.0,
+               moe_mode="fisher_schur", aux_coef=0.01, decorr_coef=0.05,
+               fisher_freq=50, bias_step=0.02):
+    """Train masked-diffusion LM with AdamW, K-FAC, Muon, or Shampoo."""
     rng = np.random.default_rng(seed)
     lr_sched = make_lr_schedule(lr, warmup, steps)
     use_kfac = optimizer_name == "kfac_zeta"
-    optimizer = None if use_kfac else _AdamW2D(learning_rate=lr_sched,
-                                               weight_decay=weight_decay,
-                                               bias_correction=True)
+    use_precond = optimizer_name in ("muon", "shampoo")
+    optimizer = None if (use_kfac or use_precond) else _AdamW2D(
+        learning_rate=lr_sched, weight_decay=weight_decay, bias_correction=True
+    )
 
     is_moe = getattr(model, "n_experts", 1) > 1
     use_fisher_decorr = is_moe and moe_mode in ("fisher_decorr", "fisher_schur")
@@ -642,6 +643,10 @@ def train_dllm(model, train_data, *, steps, batch_size, seq_len, lr=3e-3,
         if use_kfac:
             kfac_step_update(model, kfac, loss, grads, cap, step, cur_lr,
                              weight_decay)
+        elif use_precond:
+            dirs = precond_opt.precondition(model, grads, cur_lr, step)
+            apply_directions(model, dirs, cur_lr, weight_decay)
+            mx.eval(loss, model.parameters(), *precond_opt.state_arrays())
         else:
             optimizer.update(model, grads)
             mx.eval(model.parameters(), optimizer.state)

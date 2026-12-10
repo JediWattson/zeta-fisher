@@ -16,6 +16,7 @@ from .dllm import (MaskedDiffusionLMMLX, effective_rank_summary,
                    evaluate_dllm_binned, sample_dllm, train_dllm,
                    unigram_baseline)
 from .kfac import KFACZetaMLX
+from .optimizers import MuonMLX, ShampooMLX
 
 OUT = "results/mlx_fsz_dllm"
 
@@ -116,8 +117,24 @@ def run_optimizer_comparison(cfg):
                 hist = train_dllm(model, train_data, optimizer_name="adamw",
                                   seed=seed, **kw)
                 s_mean = None
+            elif opt == "muon":
+                kfac = None
+                muon = MuonMLX(model, max_out_dim=cfg.max_out_dim)
+                hist = train_dllm(model, train_data, optimizer_name="muon",
+                                  precond_opt=muon, seed=seed, **kw)
+                s_mean = None
+            elif opt == "shampoo":
+                kfac = None
+                shamp = ShampooMLX(model, eig_freq=cfg.eig_freq,
+                                   cov_freq=cfg.cov_freq,
+                                   ema_decay=cfg.ema_decay,
+                                   max_out_dim=cfg.max_out_dim)
+                hist = train_dllm(model, train_data, optimizer_name="shampoo",
+                                  precond_opt=shamp, seed=seed, **kw)
+                s_mean = None
             else:
                 input_only = opt == "input_white_s100"
+                polar_orth = opt == "kfac_polar_s050"
                 sval = 1.0 if opt in ("input_white_s100", "kfac_s100") else 0.5
                 kfac = KFACZetaMLX(model, adaptive=(opt == "kfac_adaptive"),
                                    s=sval, eig_freq=cfg.eig_freq,
@@ -126,7 +143,8 @@ def run_optimizer_comparison(cfg):
                                    max_out_dim=cfg.max_out_dim,
                                    cov_device=cfg.cov_device,
                                    inv_mode=cfg.inv_mode,
-                                   input_only=input_only)
+                                   input_only=input_only,
+                                   polar_orth=polar_orth)
                 hist = train_dllm(model, train_data,
                                   optimizer_name="kfac_zeta", kfac=kfac,
                                   seed=seed, **kw)

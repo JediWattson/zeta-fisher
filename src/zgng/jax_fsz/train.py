@@ -40,6 +40,7 @@ from .kfac import (
     KFACState,
     apply_adamw_step,
     apply_kfac_step,
+    apply_muon_step,
     init_adamw_state,
     init_kfac_state,
     refresh_preconditioners,
@@ -252,12 +253,13 @@ def train(
     clean_v = model_cfg.effective_clean_vocab
     mask_id = model_cfg.mask_token_id
 
-    use_kfac = optimizer != "adamw"
+    use_kfac = optimizer not in ("adamw", "muon")
     if kfac_cfg is None:
         kfac_cfg = KFACConfig(
             s=1.0 if optimizer in ("kfac_s100", "input_white_s100") else 0.5,
             adaptive=(optimizer == "kfac_adaptive"),
             input_only=(optimizer == "input_white_s100"),
+            polar_orth=(optimizer == "kfac_polar_s050"),
             weight_decay=weight_decay,
         )
 
@@ -390,9 +392,16 @@ def train(
             grads, gnorm = clip_grads_global_norm(grads, clip_norm)
         else:
             gnorm = jnp.asarray(0.0, dtype=jnp.float32)
-        new_p, new_st = apply_adamw_step(
-            p, grads, st, lr_arr, betas=kfac_cfg.betas, eps=kfac_cfg.adam_eps, weight_decay=weight_decay
-        )
+        if optimizer == "muon":
+            new_p, new_st = apply_muon_step(
+                p, grads, st, lr_arr, model_cfg,
+                betas=kfac_cfg.betas, eps=kfac_cfg.adam_eps,
+                weight_decay=weight_decay, max_out_dim=kfac_cfg.max_out_dim,
+            )
+        else:
+            new_p, new_st = apply_adamw_step(
+                p, grads, st, lr_arr, betas=kfac_cfg.betas, eps=kfac_cfg.adam_eps, weight_decay=weight_decay
+            )
         return new_p, new_st, gnorm
 
     @functools.partial(jax.jit, donate_argnums=(0, 1, 2, 3))
@@ -612,7 +621,7 @@ def main():
     ap.add_argument(
         "--optimizer",
         default="kfac_s050",
-        choices=["adamw", "kfac_s050", "kfac_s100", "kfac_adaptive", "input_white_s100"],
+        choices=["adamw", "muon", "kfac_s050", "kfac_polar_s050", "kfac_s100", "kfac_adaptive", "input_white_s100"],
     )
     ap.add_argument("--steps", type=int, default=20000)
     ap.add_argument("--batch_size", type=int, default=64, help="Global microbatch size across all TPU chips")
@@ -658,6 +667,7 @@ def main():
         s=1.0 if args.optimizer in ("kfac_s100", "input_white_s100") else 0.5,
         adaptive=(args.optimizer == "kfac_adaptive"),
         input_only=(args.optimizer == "input_white_s100"),
+        polar_orth=(args.optimizer == "kfac_polar_s050"),
         damping=args.damping,
         damping_mode=args.damping_mode,
         eig_freq=args.eig_freq,

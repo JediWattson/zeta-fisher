@@ -63,14 +63,14 @@ transformers, with two nuanced positive findings:
 - `docs/research_report.md` — optimizer-phase empirical report
 - `docs/fsz_transformer_report.md` — transformer-phase report incl. MLX
   results, K-FAC ablations, 250M-scale Apple Silicon measurements
-- `tests/` — 102 tests
+- `tests/` — 103 tests
 
 ## Setup and verify
 
 ```bash
 python3.12 -m venv .venv
 .venv/bin/pip install -e '.[dev,mlx]'   # mlx extra is Apple-Silicon-only
-.venv/bin/python -m pytest -q          # 102 passing
+.venv/bin/python -m pytest -q          # 103 passing
 ```
 
 MLX benchmarks (Apple Silicon; downloads WikiText-2 on first run):

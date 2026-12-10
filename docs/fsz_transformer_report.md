@@ -860,6 +860,53 @@ Key findings from the controlled ablation:
    0.104`, `eff_unique_experts ≈ 3.14` of 4 on `moe_switch`), making the extra
    predictive-KL `fisher_schur` penalty redundant here (`3.937` vs `3.921`).
 
+#### Four-way optimizer showdown on 5.4M FineWeb-Edu BPE-4k RoPE dLLM: AdamW vs. Shampoo vs. K-FAC (`s=0.5`) vs. Muon
+
+To test whether instantaneous polar orthogonalization (**Muon**: 5-step quintic
+Newton-Schulz $\text{NS}_5(M) \approx U V^T$ with Moonlight RMS scaling
+`0.2 * sqrt(max(m, n))`) or gradient-covariance **Shampoo** ($L^{-1/4} M
+R^{-1/4}$ via GPU coupled Newton-Schulz + Adam grafting) beats per-token
+`kfac_s050`, we implemented `MuonMLX` and `ShampooMLX` in
+`src/zgng/mlx_fsz/optimizers.py` (tracking the exact same hidden transformer
+2D weights with `max_out_dim=2048`, `head`/embeddings on 2D-WD AdamW) and ran
+leak-free `heldout` LR scans followed by a strictly sequential 2-seed `valid`
+comparison (`d_model=256, n_heads=4, n_layers=4, d_ff=1024`, `B=16, T=128`):
+
+Held-out LR scans (1,000 steps, seed 0):
+- `shampoo`: `6e-4→4.056`, **`1e-3→3.987`**, `2e-3→4.071`, `4e-3→4.693`
+- `muon`: `6e-4→4.182`, `1e-3→3.999`, `2e-3→3.834`, **`4e-3→3.784`**, `6e-3→3.813`, `1e-2→3.883`
+
+| Optimizer (`valid`, 2 seeds, ~47–49 s wall-clock) | Steps | LR | `valid` CE (mean ± sd) | Seeds (0 / 1) | Wall time | `w_rank` ($d_{\text{eff}}/d$) |
+|---|---:|---:|---:|---|---:|---:|
+| `adamw` (matched-step) | 1000 | `6e-4` | 4.1864 ± 0.0047 | 4.1897 / 4.1830 | 36.1 s | 0.402 |
+| `adamw` (time-matched) | 1250 | `6e-4` | 4.0876 ± 0.0018 | 4.0863 / 4.0889 | 48.9 s | 0.372 |
+| `shampoo` ($L^{-1/4} M R^{-1/4}$) | 1000 | `1e-3` | 4.0016 ± 0.0202 | 4.0159 / 3.9873 | 47.0 s | 0.346 |
+| `kfac_s050` ($G^{-1/2} M A^{-1/2}$) | 1000 | `2e-3` | 3.8937 ± 0.0104 | 3.8863 / 3.9010 | 49.0 s | 0.343 |
+| `muon` ($\text{NS}_5(M) \approx U V^T$) | 1000 | `4e-3` | 3.7760 ± 0.0027 | 3.7741 / 3.7779 | 47.4 s | 0.461 |
+| **`kfac_polar_s050` ($\text{NS}_5(G^{-1/2} M A^{-1/2})$)** | **1000** | **`4e-3`** | **3.7290 ± 0.0069** | **3.7339 / 3.7241** | **~1.28× Muon** | **0.541** |
+| **`muon` (time-matched to Polar-KFAC)** | **1280** | **`4e-3`** | **3.7040 ± 0.0063** | **3.7085 / 3.6996** | **1.28× Muon** | **0.456** |
+| `kfac_s050` (1.55× budget ref) | 1550 | `2e-3` | 3.7377 ± 0.0032 | 3.7400 / 3.7355 | 76.8 s | 0.366 |
+
+Key findings:
+1. **Clean matched-step hierarchy across all 5 optimizers**:
+   `adamw` (`4.186`) → `shampoo` (`4.002`) → `kfac_s050` (`3.894`) → `muon`
+   (`3.776`) → **`kfac_polar_s050` (`3.729`)**. Adding 5-step polar
+   orthogonalization (`polar_orth=True` in `KFACZetaMLX`) boosts K-FAC by
+   **−0.165 nats** (beating 1,550-step `kfac_s050`'s `3.738` in 1,000 steps!)
+   and beats matched-step Muon on both seeds by **−0.047 nats** (−0.040 /
+   −0.054), with the highest organic weight effective rank of all optimizers
+   (**`w_rank = 0.541`** vs `0.461` for Muon and `0.343` for `kfac_s050`).
+   (Fisher-spectral-norm pullback $G^{-1/2}\text{NS}_5(G^{-1/2} M A^{-1/2})
+   A^{-1/2}$ also beat Muon on `heldout`, `3.748` vs `3.784`, trailing direct
+   Polar-KFAC `3.722`.)
+2. **Wall-clock trade-off at tiny 5.4M scale**: because `kfac_polar_s050`
+   costs ~1.28× Muon per step on Apple Silicon MLX (1.09× `kfac_s050`),
+   1,280-step time-matched Muon (`3.704`) narrowly edges out 1,000-step
+   `kfac_polar_s050` (`3.729`, +0.025 nats on both seeds) with zero covariance
+   RAM. Under large-batch TPU gradient accumulation (where K-FAC captures only
+   1 of 4–8 microbatches, cutting overhead toward ~1.10×), Polar-KFAC's ~1.17×
+   step-efficiency edge over Muon is directly positioned to win wall-clock too.
+
 Remaining dLLM controls before stronger claims: full multi-billion-token TPU
 convergence (124M 500M-token pilot reached `4.2106` valid CE / `11.52` low-noise
 PPL at `186.7k tok/s` with `0.58 s` sharded Newton-Schulz refreshes; 305.3M run
