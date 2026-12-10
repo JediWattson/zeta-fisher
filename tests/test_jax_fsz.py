@@ -499,3 +499,47 @@ def test_jax_muon_and_kfac_polar_smoke(tmp_path):
             sample_prompt=None,
         )
         assert len(h["loss"]) >= 2 and np.isfinite(h["loss"][-1])
+
+
+def test_jax_crt_causal_and_dllm_with_kfac_polar(tmp_path):
+    arr = np.tile(np.arange(16, dtype=np.uint16), 128)
+    p = str(tmp_path / "t.bin")
+    arr.tofile(p)
+
+    # 1. Strictly causal check for causal CRT model
+    cfg_c = _tiny_cfg(is_dllm=False, vocab_size=32, max_len=16, crt_moduli=(13, 17, 19, 23), crt_ngram=3)
+    params_c = init_params(cfg_c, jax.random.PRNGKey(30))
+    rng = np.random.default_rng(31)
+    x = rng.integers(0, 32, size=(2, 12), dtype=np.int32)
+    x_mod = x.copy()
+    x_mod[:, -1] = (x_mod[:, -1] + 5) % 32
+    la, _ = forward(params_c, jnp.asarray(x), cfg_c)
+    lb, _ = forward(params_c, jnp.asarray(x_mod), cfg_c)
+    assert float(jnp.max(jnp.abs(la[:, :-1] - lb[:, :-1]))) < 1e-5
+    assert float(jnp.max(jnp.abs(la[:, -1] - lb[:, -1]))) > 0.0
+
+    # 2. End-to-end kfac_polar_s050 training smoke for BOTH causal CRT and dLLM CRT
+    for is_dllm in (False, True):
+        cfg = _tiny_cfg(is_dllm=is_dllm, vocab_size=32, max_len=16, crt_moduli=(13, 17, 19, 23), crt_ngram=3)
+        kcfg = KFACConfig(
+            s=0.5, adaptive=False, polar_orth=True,
+            eig_freq=2, eig_device="device", inv_mode="newton_schulz",
+        )
+        h = train(
+            cfg,
+            train_data=TokenMemmap(p),
+            optimizer="kfac_polar_s050",
+            steps=4,
+            batch_size=4,
+            grad_accum=1,
+            seq_len=16,
+            lr=4e-3,
+            warmup=1,
+            kfac_cfg=kcfg,
+            out_dir=str(tmp_path / f"out_crt_{int(is_dllm)}"),
+            log_every=2,
+            eval_every=999,
+            ckpt_every=0,
+            sample_prompt=None,
+        )
+        assert len(h["loss"]) >= 2 and np.isfinite(h["loss"][-1])

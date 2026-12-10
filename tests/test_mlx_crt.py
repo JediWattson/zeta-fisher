@@ -159,3 +159,46 @@ def test_diagnostics_weight_rank_and_int8_quant():
     data = rng.integers(0, 64, size=512, dtype=np.int32)
     dq = eval_int8_quant_degradation(model, data, batch_size=4, seq_len=16, max_batches=2)
     assert math.isfinite(dq)
+
+
+def test_crt_lm_kfac_polar_and_muon_steps():
+    from zgng.mlx_fsz.optimizers import MuonMLX
+    from zgng.mlx_fsz.train import apply_directions, kfac_step_update
+
+    rng = np.random.default_rng(11)
+    xb = mx.array(rng.integers(0, 64, size=(4, 16), dtype=np.int32))
+    yb = mx.array(rng.integers(0, 64, size=(4, 16), dtype=np.int32))
+
+    # 1. Polar-KFAC on CRTCausalLM (tracks blocks + crt.fuse1/fuse2/gate + head)
+    mx.random.seed(0)
+    m_pk = CRTCausalLM(
+        vocab_size=64, d_model=32, n_heads=4, n_layers=2, d_ff=64, max_len=32,
+        crt_moduli=(13, 17, 19, 23), crt_ngram=3, crt_d_sub=8, crt_inject_after=0,
+    )
+    kfac = KFACZetaMLX(
+        m_pk, s=0.5, adaptive=False, damping=0.05, damping_mode="relative",
+        cov_freq=1, eig_freq=1, cov_device="gpu", inv_mode="auto", polar_orth=True,
+    )
+    cap = {}
+    lag = nn.value_and_grad(m_pk, lambda m, x, y: (cap.clear(), cross_entropy_loss(m(x, cap=cap), y))[1])
+    for step in (1, 2):
+        loss, grads = lag(m_pk, xb, yb)
+        kfac_step_update(m_pk, kfac, loss, grads, cap, step, 2e-3, 0.05)
+        assert math.isfinite(float(loss))
+    assert "crt.fuse1.weight" in kfac.polar_buf
+    assert "crt.tables.0.weight" in kfac.adam_m
+
+    # 2. Muon on CRTCausalLM
+    mx.random.seed(0)
+    m_mu = CRTCausalLM(
+        vocab_size=64, d_model=32, n_heads=4, n_layers=2, d_ff=64, max_len=32,
+        crt_moduli=(13, 17, 19, 23), crt_ngram=3, crt_d_sub=8, crt_inject_after=0,
+    )
+    muon = MuonMLX(m_mu)
+    lag_m = nn.value_and_grad(m_mu, lambda m, x, y: cross_entropy_loss(m(x), y))
+    for step in (1, 2):
+        loss, grads = lag_m(m_mu, xb, yb)
+        dirs = muon.precondition(m_mu, grads, 2e-3, step)
+        apply_directions(m_mu, dirs, 2e-3, 0.05)
+        mx.eval(loss, m_mu.parameters(), *muon.state_arrays())
+        assert math.isfinite(float(loss))

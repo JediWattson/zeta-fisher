@@ -55,7 +55,8 @@ import numpy as np
 from .data import load_fineweb_bpe4k, load_wikitext2, sample_batch, sequential_batches
 from .kfac import KFACZetaMLX
 from .model import Block, _linear, cross_entropy_loss
-from .train import _AdamW2D, kfac_step_update, make_lr_schedule
+from .optimizers import MuonMLX
+from .train import _AdamW2D, apply_directions, kfac_step_update, make_lr_schedule
 
 
 def is_prime(n: int) -> bool:
@@ -876,13 +877,16 @@ def run_lm_benchmark(
 
             rng = np.random.default_rng(seed * 997 + 13)
             sched = make_lr_schedule(lr, warmup, steps)
-            use_kfac = optimizer == "kfac_s050"
+            use_kfac = optimizer in ("kfac_s050", "kfac_polar_s050")
+            use_muon = optimizer == "muon"
             kfac = None
+            muon = None
             opt = None
             if use_kfac:
                 kfac = KFACZetaMLX(
                     model,
                     s=0.5,
+                    adaptive=False,
                     damping=0.05,
                     damping_mode="relative",
                     cov_freq=2,
@@ -890,7 +894,10 @@ def run_lm_benchmark(
                     cov_device="gpu",
                     inv_mode="auto",
                     max_out_dim=2048,
+                    polar_orth=(optimizer == "kfac_polar_s050"),
                 )
+            elif use_muon:
+                muon = MuonMLX(model, max_out_dim=2048)
             else:
                 opt = _AdamW2D(learning_rate=sched, weight_decay=weight_decay, bias_correction=True)
 
@@ -915,6 +922,10 @@ def run_lm_benchmark(
                 grads, _ = optim.clip_grad_norm(grads, 1.0)
                 if use_kfac:
                     kfac_step_update(model, kfac, loss, grads, cap, step, cur_lr, weight_decay)
+                elif use_muon:
+                    dirs = muon.precondition(model, grads, cur_lr, step)
+                    apply_directions(model, dirs, cur_lr, weight_decay)
+                    mx.eval(loss, model.parameters(), *muon.state_arrays())
                 else:
                     opt.update(model, grads)
                     mx.eval(loss, model.parameters(), opt.state)
@@ -1006,7 +1017,7 @@ def main(argv: list[str] | None = None) -> None:
     p = argparse.ArgumentParser(description="CRT prime-modulus anti-collision overtraining benchmarks")
     p.add_argument("--mode", choices=("synthetic", "lm", "all"), default="all")
     p.add_argument("--dataset", choices=("wikitext2", "fineweb_bpe4k"), default="wikitext2")
-    p.add_argument("--optimizer", choices=("adamw", "kfac_s050"), default="adamw")
+    p.add_argument("--optimizer", choices=("adamw", "muon", "kfac_s050", "kfac_polar_s050"), default="adamw")
     p.add_argument("--steps", type=int, default=2000)
     p.add_argument("--synth_steps", type=int, default=2500)
     p.add_argument("--batch_size", type=int, default=32)

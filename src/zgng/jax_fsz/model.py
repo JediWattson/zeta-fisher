@@ -47,11 +47,24 @@ class ModelConfig:
     compute_dtype: str = "bfloat16"
     is_dllm: bool = False
     clean_vocab_size: int = 0
+    crt_moduli: tuple[int, ...] = ()
+    crt_ngram: int = 3
+    crt_inject_after: int = 0
+    crt_d_sub: int = 0
 
     @property
     def d_head(self) -> int:
         assert self.d_model % self.n_heads == 0
         return self.d_model // self.n_heads
+
+    @property
+    def effective_crt_d_sub(self) -> int:
+        if not self.crt_moduli:
+            return 0
+        if self.crt_d_sub > 0:
+            return self.crt_d_sub
+        assert self.d_model % len(self.crt_moduli) == 0
+        return self.d_model // len(self.crt_moduli)
 
     @property
     def jnp_dtype(self) -> jnp.dtype:
@@ -119,9 +132,31 @@ PRESETS: dict[str, ModelConfig] = {
 }
 
 
+def _next_prime(n: int) -> int:
+    cand = max(2, int(n))
+    if cand > 2 and cand % 2 == 0:
+        cand += 1
+    while True:
+        if cand < 2:
+            cand = 2
+        if cand == 2:
+            return 2
+        d = 3
+        ok = True
+        while d * d <= cand:
+            if cand % d == 0:
+                ok = False
+                break
+            d += 2
+        if ok:
+            return cand
+        cand += 2
+
+
 def init_params(cfg: ModelConfig, key: jax.Array) -> dict[str, Any]:
     """Initialize fp32 master parameters with GPT-2 residual output scaling."""
-    keys = jax.random.split(key, 4 + cfg.n_layers * 6)
+    n_crt_keys = (len(cfg.crt_moduli) + 4) if cfg.crt_moduli else 0
+    keys = jax.random.split(key, 4 + cfg.n_layers * 6 + n_crt_keys)
     ki = 0
 
     def normal(shape, std):
@@ -158,6 +193,16 @@ def init_params(cfg: ModelConfig, key: jax.Array) -> dict[str, Any]:
     if cfg.is_dllm:
         out["time_fc1"] = normal((cfg.d_model, cfg.d_model), base_std)
         out["time_fc2"] = jnp.zeros((cfg.d_model, cfg.d_model), dtype=jnp.float32)
+    if cfg.crt_moduli:
+        d_sub = cfg.effective_crt_d_sub
+        d_concat = len(cfg.crt_moduli) * d_sub
+        for r, m in enumerate(cfg.crt_moduli):
+            out[f"crt_tbl_{r}"] = normal((int(m), d_sub), base_std)
+        out["crt_norm"] = jnp.ones((d_concat,), dtype=jnp.float32)
+        out["crt_fuse1"] = normal((cfg.d_model, d_concat), base_std)
+        out["crt_fuse2"] = normal((cfg.d_model, cfg.d_model), resid_std)
+        out["crt_gate"] = normal((cfg.d_model, cfg.d_model), base_std)
+        out["crt_gate_bias"] = jnp.full((cfg.d_model,), -1.5, dtype=jnp.float32)
     return out
 
 
@@ -321,6 +366,83 @@ def timestep_embedding(timesteps: jax.Array, dim: int, max_period: float = 10000
     return emb
 
 
+def _crt_ngram_indices_jax(
+    tokens: jax.Array,
+    moduli: tuple[int, ...],
+    *,
+    vocab_size: int,
+    ngram: int = 3,
+    bidirectional: bool = False,
+) -> list[jax.Array]:
+    """Exact integer modular n-gram indices for CRT memory banks on TPU/CPU."""
+    B, T = tokens.shape
+    base = _next_prime(max(vocab_size + 1, max(int(m) for m in moduli)) + 1)
+    tok1 = tokens.astype(jnp.int32) + 1
+    shifted: list[jax.Array] = []
+    if bidirectional:
+        half = ngram // 2
+        for offset in range(-half, ngram - half):
+            if offset == 0:
+                shifted.append(tok1)
+            elif offset < 0:
+                k = -offset
+                if k >= T:
+                    shifted.append(jnp.zeros((B, T), dtype=jnp.int32))
+                else:
+                    shifted.append(jnp.concatenate([jnp.zeros((B, k), dtype=jnp.int32), tok1[:, :-k]], axis=1))
+            else:
+                k = offset
+                if k >= T:
+                    shifted.append(jnp.zeros((B, T), dtype=jnp.int32))
+                else:
+                    shifted.append(jnp.concatenate([tok1[:, k:], jnp.zeros((B, k), dtype=jnp.int32)], axis=1))
+    else:
+        shifted.append(tok1)
+        for j in range(1, ngram):
+            if j >= T:
+                shifted.append(jnp.zeros((B, T), dtype=jnp.int32))
+            else:
+                shifted.append(jnp.concatenate([jnp.zeros((B, j), dtype=jnp.int32), tok1[:, :-j]], axis=1))
+
+    out: list[jax.Array] = []
+    for m in moduli:
+        m_int = int(m)
+        acc = jnp.zeros((B, T), dtype=jnp.int32)
+        coeff = 1 % m_int
+        for j in range(ngram):
+            if coeff != 0:
+                term = (shifted[j] % m_int) * coeff
+                acc = (acc + term) % m_int
+            coeff = (coeff * base) % m_int
+        out.append(acc)
+    return out
+
+
+def _apply_crt_memory(
+    params: dict[str, Any],
+    tokens: jax.Array,
+    h_ctx: jax.Array,
+    cfg: ModelConfig,
+) -> jax.Array:
+    """Context-gated CRT prime-modulus n-gram memory injection."""
+    dtype = cfg.jnp_dtype
+    idxs = _crt_ngram_indices_jax(
+        tokens,
+        cfg.crt_moduli,
+        vocab_size=cfg.vocab_size,
+        ngram=cfg.crt_ngram,
+        bidirectional=cfg.is_dllm,
+    )
+    embs = [params[f"crt_tbl_{r}"][idx].astype(dtype) for r, idx in enumerate(idxs)]
+    z = embs[0] if len(embs) == 1 else jnp.concatenate(embs, axis=-1)
+    u = _rms_norm(z, params["crt_norm"])
+    h_mem = jax.nn.gelu(_plain_linear(u, params["crt_fuse1"]), approximate=True)
+    delta = _plain_linear(h_mem, params["crt_fuse2"])
+    gate_pre = _plain_linear(h_ctx, params["crt_gate"]) + params["crt_gate_bias"].astype(dtype)
+    g = jax.nn.sigmoid(gate_pre.astype(jnp.float32)).astype(dtype)
+    return h_ctx + g * delta
+
+
 def forward(
     params: dict[str, Any],
     tokens: jax.Array,
@@ -342,6 +464,8 @@ def forward(
         t_emb = jax.nn.gelu(_plain_linear(t_emb, params["time_fc1"]), approximate=True)
         t_emb = _plain_linear(t_emb, params["time_fc2"])
         x = x + t_emb[:, None, :]
+    if cfg.crt_moduli and cfg.crt_inject_after < 0:
+        x = _apply_crt_memory(params, tokens, x, cfg)
     cos, sin = _rope_freqs(T, cfg.d_head, cfg.rope_theta)
 
     a_covs: dict[str, jax.Array] | None = {} if capture_a else None
@@ -356,6 +480,8 @@ def forward(
             x, a_blk = jax.checkpoint(_blk_fn)(x, blk, dummy_g)
         else:
             x, a_blk = _run_block(x, blk, cos, sin, cfg, l, dummy_g, capture_a, tracked_a)
+        if cfg.crt_moduli and l == cfg.crt_inject_after:
+            x = _apply_crt_memory(params, tokens, x, cfg)
         if a_covs is not None:
             a_covs.update(a_blk)
 

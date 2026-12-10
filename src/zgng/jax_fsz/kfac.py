@@ -682,6 +682,14 @@ def apply_muon_step(
     for k, p in params.items():
         if k == "blocks":
             new_params[k], new_m[k], new_v[k] = new_blocks, new_m_blocks, new_v_blocks
+        elif k in ("crt_fuse1", "crt_fuse2", "crt_gate"):
+            g = grads[k]
+            m_new = momentum * state.m[k] + g
+            u = g + momentum * m_new
+            d = _ns_polar5_jax(u) * (rms_scale * math.sqrt(max(p.shape[0], p.shape[1])))
+            new_params[k] = _update_leaf(p, d)
+            new_m[k] = m_new
+            new_v[k] = state.v[k]
         else:
             g = grads[k]
             m_new = b1 * state.m[k] + (1.0 - b1) * g
@@ -759,6 +767,14 @@ def apply_kfac_step(
         for k, p in params.items():
             if k == "blocks":
                 new_params[k], new_m[k], new_v[k] = new_blocks, new_m_blocks, new_v_blocks
+            elif k in ("crt_fuse1", "crt_fuse2", "crt_gate"):
+                g = grads[k]
+                m_new = mom * state.adam_m[k] + g
+                u = g + mom * m_new
+                d = _ns_polar5_jax(u) * (rms * math.sqrt(max(p.shape[0], p.shape[1])))
+                new_params[k] = _update_leaf(p, d)
+                new_m[k] = m_new
+                new_v[k] = state.adam_v[k]
             else:
                 g = grads[k]
                 m_new = b1 * state.adam_m[k] + (1.0 - b1) * g

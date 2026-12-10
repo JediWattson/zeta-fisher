@@ -615,6 +615,9 @@ def main():
     ap = argparse.ArgumentParser(description="Train a CausalLM with JAX/TPU K-FAC Spectral-Zeta or AdamW")
     ap.add_argument("--preset", default="gpt124m", choices=list(PRESETS.keys()))
     ap.add_argument("--objective", default="causal", choices=["causal", "dllm"])
+    ap.add_argument("--crt_moduli", default="", help="Optional comma-separated CRT prime moduli, e.g. 503,509,521,523")
+    ap.add_argument("--crt_ngram", type=int, default=3)
+    ap.add_argument("--crt_inject_after", type=int, default=0)
     ap.add_argument("--data_dir", required=True, help="Directory containing train.bin (and optional val.bin)")
     ap.add_argument("--out_dir", default="results/jax_fsz_run")
     ap.add_argument("--gcs_dir", default=None, help="Optional gs://bucket/path to mirror checkpoints")
@@ -650,11 +653,15 @@ def main():
     args = ap.parse_args()
 
     base_cfg = PRESETS[args.preset]
+    crt_moduli = tuple(int(x.strip()) for x in args.crt_moduli.split(",") if x.strip())
     model_cfg = ModelConfig(
         **{
             **asdict(base_cfg),
             **({"compute_dtype": args.compute_dtype} if args.compute_dtype else {}),
             "is_dllm": args.objective == "dllm",
+            "crt_moduli": crt_moduli,
+            "crt_ngram": args.crt_ngram,
+            "crt_inject_after": args.crt_inject_after,
         }
     )
     seq_len = args.seq_len or model_cfg.max_len
