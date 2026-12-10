@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import asdict
 import math
 import os
 import time
@@ -26,7 +27,15 @@ import numpy as np
 from scipy.linalg import eigh as scipy_eigh
 import tiktoken
 
-from .infer_mlx import EOT_TOKEN, MLXCausalLM, SamplingConfig
+from .infer_mlx import (
+    EOT_TOKEN,
+    DiffusionConfig,
+    MLXCausalLM,
+    MLXDiffusionLM,
+    SamplingConfig,
+    _timestep_embedding_mlx,
+    is_dllm_weights,
+)
 from .model import PRESETS, PROJ_TO_A, PROJS, ModelConfig
 
 USER_PREFIX = "User: "
@@ -85,6 +94,35 @@ IDENTITY_CONVERSATIONS: list[list[dict[str, str]]] = [
     ],
 ]
 
+DLLM_IDENTITY_CONVERSATIONS: list[list[dict[str, str]]] = [
+    [
+        {"role": "user", "content": "Who are you?"},
+        {"role": "assistant", "content": "I'm Zeta-Fisher dLLM, a 124-million-parameter masked-diffusion language model trained from scratch with K-FAC spectral-zeta optimization. Instead of predicting one token left-to-right, I denoise masked text in parallel!"},
+    ],
+    [
+        {"role": "user", "content": "Hi there! Who are you?"},
+        {"role": "assistant", "content": "Hi! I'm Zeta-Fisher dLLM, a small 124M diffusion language model pretrained on Cloud TPU v5e with K-FAC (s=0.50) and fine-tuned locally on Apple Silicon. What can I help you with?"},
+    ],
+    [
+        {"role": "user", "content": "How do you generate text?"},
+        {"role": "assistant", "content": "I start from a canvas of [MASK] tokens and iteratively unmask the highest-confidence words over multiple bidirectional denoising steps, which also lets me fill in blanks in the middle of a sentence."},
+    ],
+    [
+        {"role": "user", "content": "How were you trained?"},
+        {"role": "assistant", "content": "I was pretrained on FineWeb-Edu with a masked-diffusion objective using tempered K-FAC (s=0.50) and sharded Newton-Schulz on Cloud TPU v5e-4, then fine-tuned on SmolTalk locally with MLX."},
+    ],
+    [
+        {"role": "user", "content": "Hi"},
+        {"role": "assistant", "content": "Hi there! What would you like to chat about?"},
+        {"role": "user", "content": "What's your name?"},
+        {"role": "assistant", "content": "My name is Zeta-Fisher dLLM!"},
+    ],
+    [
+        {"role": "user", "content": "What can you help me with?"},
+        {"role": "assistant", "content": "I can chat, answer everyday science and history questions, brainstorm ideas, and fill in missing blanks in sentences. Since I'm a small 124M pilot model, short direct prompts work best!"},
+    ],
+]
+
 
 def encode_conversation(
     messages: list[dict[str, str]],
@@ -124,6 +162,37 @@ def encode_conversation(
     return ids, mask
 
 
+def encode_conversation_dllm_turns(
+    messages: list[dict[str, str]],
+    enc: tiktoken.Encoding,
+    max_len: int = 384,
+) -> list[tuple[list[int], list[int]]]:
+    """Emit one dLLM SFT example per assistant turn with ALL prior turns clean (mask=0).
+
+    Matches multi-turn dLLM inference 1-to-1: prior ``User:/Assistant:`` turns and the
+    current ``User:`` prompt stay unmasked while ONLY the target assistant turn + EOT
+    are masked during training.
+    """
+    examples: list[tuple[list[int], list[int]]] = []
+    prefix_ids: list[int] = []
+    for msg in messages:
+        role = msg["role"].strip().lower()
+        content = msg["content"].strip()
+        if not content:
+            continue
+        if role == "user":
+            hdr = ("\n" if prefix_ids else "") + USER_PREFIX
+            prefix_ids.extend(enc.encode_ordinary(hdr + content + "\n" + ASST_PREFIX))
+        elif role == "assistant":
+            ans_ids = enc.encode_ordinary(" " + content)
+            ex_ids = prefix_ids + ans_ids + [EOT_TOKEN]
+            ex_mask = [0] * len(prefix_ids) + [1] * (len(ans_ids) + 1)
+            if 8 <= len(ex_ids) <= max_len and len(ans_ids) >= 3:
+                examples.append((ex_ids, ex_mask))
+            prefix_ids = prefix_ids + ans_ids
+    return examples
+
+
 def build_sft_dataset(
     enc: tiktoken.Encoding,
     *,
@@ -131,6 +200,7 @@ def build_sft_dataset(
     smoltalk_repeat: int = 3,
     max_alpaca: int = 12000,
     val_size: int = 300,
+    is_dllm: bool = False,
     seed: int = 42,
 ) -> tuple[list[tuple[list[int], list[int]]], list[tuple[list[int], list[int]]]]:
     """Build clean short-conversation SFT train/val splits."""
@@ -142,15 +212,21 @@ def build_sft_dataset(
 
     smol_examples: list[tuple[list[int], list[int]]] = []
     for row in smol_train:
-        ex = encode_conversation(row["messages"], enc, max_len=max_len)
-        if ex is not None:
-            smol_examples.append(ex)
+        if is_dllm:
+            smol_examples.extend(encode_conversation_dllm_turns(row["messages"], enc, max_len=max_len))
+        else:
+            ex = encode_conversation(row["messages"], enc, max_len=max_len)
+            if ex is not None:
+                smol_examples.append(ex)
 
     val_examples: list[tuple[list[int], list[int]]] = []
     for row in smol_test:
-        ex = encode_conversation(row["messages"], enc, max_len=max_len)
-        if ex is not None:
-            val_examples.append(ex)
+        if is_dllm:
+            val_examples.extend(encode_conversation_dllm_turns(row["messages"], enc, max_len=max_len))
+        else:
+            ex = encode_conversation(row["messages"], enc, max_len=max_len)
+            if ex is not None:
+                val_examples.append(ex)
 
     # 2. yahma/alpaca-cleaned (short, direct Q&A/instruction pairs)
     alpaca = load_dataset("yahma/alpaca-cleaned", split="train")
@@ -177,9 +253,15 @@ def build_sft_dataset(
     val_examples.extend(alp_examples[:val_size])
     alp_train = alp_examples[val_size:]
 
-    id_examples = [
-        ex for msgs in IDENTITY_CONVERSATIONS if (ex := encode_conversation(msgs, enc, max_len=max_len)) is not None
-    ]
+    id_pool = DLLM_IDENTITY_CONVERSATIONS if is_dllm else IDENTITY_CONVERSATIONS
+    id_examples: list[tuple[list[int], list[int]]] = []
+    for msgs in id_pool:
+        if is_dllm:
+            id_examples.extend(encode_conversation_dllm_turns(msgs, enc, max_len=max_len))
+        else:
+            ex = encode_conversation(msgs, enc, max_len=max_len)
+            if ex is not None:
+                id_examples.append(ex)
 
     train_examples = smol_examples * smoltalk_repeat + alp_train + id_examples * 8
     order = rng.permutation(len(train_examples))
@@ -211,11 +293,14 @@ def load_weights_dict(weights_path: str, cfg: ModelConfig) -> dict[str, Any]:
                 blk["k_norm"] = _get(f"blocks.{i}.k_norm")
             blocks.append(blk)
 
-        params = {
+        params: dict[str, Any] = {
             "tok_emb": _get("tok_emb"),
             "ln_f": _get("ln_f"),
             "blocks": blocks,
         }
+        if cfg.is_dllm or "params.time_fc1" in data.files or "time_fc1" in data.files:
+            params["time_fc1"] = _get("time_fc1")
+            params["time_fc2"] = _get("time_fc2")
     mx.eval(params)
     return params
 
@@ -227,6 +312,9 @@ def save_weights_fp16(params: dict[str, Any], out_path: str) -> None:
         "params.tok_emb": np.asarray(params["tok_emb"]).astype(np.float16),
         "params.ln_f": np.asarray(params["ln_f"]).astype(np.float16),
     }
+    if "time_fc1" in params:
+        flat["params.time_fc1"] = np.asarray(params["time_fc1"]).astype(np.float16)
+        flat["params.time_fc2"] = np.asarray(params["time_fc2"]).astype(np.float16)
     for i, blk in enumerate(params["blocks"]):
         for k, v in blk.items():
             flat[f"params.blocks.{i}.{k}"] = np.asarray(v).astype(np.float16)
@@ -274,6 +362,7 @@ def forward_train(
     tokens: mx.array,
     cfg: ModelConfig,
     cov_cap: dict[str, mx.array] | None = None,
+    timesteps: mx.array | None = None,
 ) -> mx.array:
     """Bit-matched bfloat16 forward pass returning fp32 logits ``(B, T, V)``."""
     B, T = tokens.shape
@@ -283,7 +372,14 @@ def forward_train(
 
     tok_emb = params["tok_emb"].astype(dtype)
     x = tok_emb[tokens]
+    if cfg.is_dllm:
+        if timesteps is None:
+            raise ValueError("timesteps must be provided when cfg.is_dllm=True")
+        t_emb = _timestep_embedding_mlx(timesteps * 1000.0, cfg.d_model).astype(dtype)
+        t_emb = nn.gelu_approx(t_emb @ params["time_fc1"].astype(dtype).T) @ params["time_fc2"].astype(dtype).T
+        x = x + t_emb[:, None, :]
 
+    attn_mask = None if cfg.is_dllm else "causal"
     for l, blk in enumerate(params["blocks"]):
         h1 = mx.fast.rms_norm(x, blk["ln1"].astype(dtype), 1e-6)
         if cov_cap is not None:
@@ -305,7 +401,7 @@ def forward_train(
         )
         v = v.transpose(0, 2, 1, 3)
 
-        attn = mx.fast.scaled_dot_product_attention(q, k, v, scale=scale, mask="causal")
+        attn = mx.fast.scaled_dot_product_attention(q, k, v, scale=scale, mask=attn_mask)
         merged = attn.transpose(0, 2, 1, 3).reshape(B, T, cfg.d_model)
         if cov_cap is not None:
             cov_cap[f"A:b{l}.o"] = _input_cov_mlx(merged)
@@ -336,6 +432,27 @@ def masked_ce_loss(
     per_tok = nn.losses.cross_entropy(logits, y, reduction="none")
     denom = mx.maximum(mx.sum(m), mx.array(1.0, dtype=mx.float32))
     return mx.sum(per_tok * m) / denom
+
+
+def dllm_sft_loss(
+    params: dict[str, Any],
+    x0: mx.array,
+    xt: mx.array,
+    timesteps: mx.array,
+    corrupt_mask: mx.array,
+    resp_len: mx.array,
+    cfg: ModelConfig,
+    cov_cap: dict[str, mx.array] | None = None,
+) -> mx.array:
+    """LLaDA-style SFT masked-diffusion loss: 1/t-weighted CE over masked assistant tokens."""
+    logits = forward_train(params, xt, cfg, cov_cap=cov_cap, timesteps=timesteps)
+    clean_v = cfg.effective_clean_vocab
+    clean_logits = logits[..., :clean_v]
+    logp = clean_logits - mx.logsumexp(clean_logits, axis=-1, keepdims=True)
+    nll = -mx.take_along_axis(logp, x0[:, :, None], axis=-1).squeeze(-1)
+    weighted = nll * corrupt_mask / timesteps[:, None]
+    per_ex = mx.sum(weighted, axis=1) / mx.maximum(resp_len, mx.array(1.0, dtype=mx.float32))
+    return mx.mean(per_ex)
 
 
 def _eigh_normed_fp32(mat: np.ndarray, bc: float) -> tuple[np.ndarray, np.ndarray] | None:
@@ -524,6 +641,71 @@ def pad_batch(
     return mx.array(x), mx.array(y), mx.array(m), valid_tokens
 
 
+def pad_batch_dllm(
+    batch: list[tuple[list[int], list[int]]],
+    *,
+    mask_id: int,
+    rng: np.random.Generator,
+    pad_multiple: int = 32,
+    t_min: float = 0.05,
+    t_max: float = 1.0,
+    fixed_count: bool = False,
+    eot_pad_supervise: int = 12,
+) -> tuple[mx.array, mx.array, mx.array, mx.array, mx.array, int]:
+    """LLaDA-style dLLM SFT batch: mask ONLY assistant tokens (plus small trailing EOT pad)."""
+    max_seq = max(len(ids) for ids, _ in batch)
+    t_len = ((max_seq + pad_multiple - 1) // pad_multiple) * pad_multiple
+    t_len = max(t_len, pad_multiple)
+    B = len(batch)
+
+    x0 = np.full((B, t_len), EOT_TOKEN, dtype=np.int32)
+    xt = np.full((B, t_len), EOT_TOKEN, dtype=np.int32)
+    corrupt_mask = np.zeros((B, t_len), dtype=np.float32)
+    resp_len = np.ones((B,), dtype=np.float32)
+
+    u = (np.arange(B, dtype=np.float64) + rng.random(B)) / B
+    rng.shuffle(u)
+    t_arr = (t_min + (t_max - t_min) * u).astype(np.float32)
+
+    valid_tokens = 0
+    for i, (ids, rmask) in enumerate(batch):
+        n = min(len(ids), t_len)
+        x0[i, :n] = ids[:n]
+        xt[i, :n] = ids[:n]
+        eligible = np.zeros((t_len,), dtype=bool)
+        eligible[:n] = np.asarray(rmask[:n], dtype=bool)
+        # Supervise up to eot_pad_supervise trailing EOT slots so the dLLM learns to emit EOT after answers
+        extra_eot = min(eot_pad_supervise, t_len - n)
+        if extra_eot > 0:
+            eligible[n : n + extra_eot] = True
+        elig_pos = np.flatnonzero(eligible)
+        n_elig = len(elig_pos)
+        resp_len[i] = float(max(n_elig, 1))
+        if n_elig == 0:
+            continue
+        if fixed_count:
+            k = int(np.clip(round(float(t_arr[i]) * n_elig), 1, n_elig))
+            chosen = rng.choice(elig_pos, size=k, replace=False)
+            t_arr[i] = k / float(n_elig)
+        else:
+            sel = rng.random(n_elig) < float(t_arr[i])
+            if not sel.any():
+                sel[int(rng.integers(0, n_elig))] = True
+            chosen = elig_pos[sel]
+        corrupt_mask[i, chosen] = 1.0
+        xt[i, chosen] = mask_id
+        valid_tokens += len(chosen)
+
+    return (
+        mx.array(x0),
+        mx.array(xt),
+        mx.array(t_arr),
+        mx.array(corrupt_mask),
+        mx.array(resp_len),
+        valid_tokens,
+    )
+
+
 def cosine_lr(step: int, *, base_lr: float, warmup: int, total_steps: int, min_ratio: float = 0.1) -> float:
     if warmup > 0 and step < warmup:
         return base_lr * (step + 1) / warmup
@@ -557,17 +739,23 @@ def run_sft(
     log_every: int = 15,
     seed: int = 42,
 ) -> dict[str, Any]:
-    cfg = PRESETS[preset]
+    base_cfg = PRESETS[preset]
+    dllm_mode = is_dllm_weights(weights_path)
+    cfg = ModelConfig(**{**asdict(base_cfg), "is_dllm": dllm_mode})
     mx.set_cache_limit(2 * 1024**3)
     enc = tiktoken.get_encoding("gpt2")
 
     use_kfac = optimizer != "adamw"
-    print("Building SFT dataset (smoltalk everyday-conversations + alpaca-cleaned)...", flush=True)
+    print(
+        f"Building {'dLLM ' if dllm_mode else ''}SFT dataset (smoltalk everyday-conversations + alpaca-cleaned)...",
+        flush=True,
+    )
     train_data, val_data = build_sft_dataset(
         enc,
         max_len=max_len,
         smoltalk_repeat=smoltalk_repeat,
         max_alpaca=max_alpaca,
+        is_dllm=dllm_mode,
         seed=seed,
     )
     eff_batch = batch_size * grad_accum
@@ -578,7 +766,8 @@ def run_sft(
 
     print(
         f"SFT data: {len(train_data):,} train / {len(val_data):,} val examples | "
-        f"opt={optimizer} | eff_batch={eff_batch} ({batch_size}x{grad_accum}) | steps={total_steps}",
+        f"obj={'dllm' if dllm_mode else 'causal'} | opt={optimizer} | "
+        f"eff_batch={eff_batch} ({batch_size}x{grad_accum}) | steps={total_steps}",
         flush=True,
     )
 
@@ -600,16 +789,39 @@ def run_sft(
         else None
     )
 
-    loss_and_grad = mx.value_and_grad(lambda p, x, y, m: masked_ce_loss(p, x, y, m, cfg))
+    if dllm_mode:
+        loss_and_grad = mx.value_and_grad(
+            lambda p, x0, xt, t, cm, rl: dllm_sft_loss(p, x0, xt, t, cm, rl, cfg)
+        )
+        val_rng = np.random.default_rng(12345)
+        fixed_val_batches = [
+            pad_batch_dllm(
+                val_data[i : i + batch_size],
+                mask_id=cfg.mask_token_id,
+                rng=val_rng,
+                fixed_count=True,
+            )
+            for i in range(0, min(len(val_data), 192), batch_size)
+        ]
 
-    def eval_val(p: dict[str, Any]) -> float:
-        losses = []
-        for i in range(0, min(len(val_data), 256), batch_size):
-            xb, yb, mb, _ = pad_batch(val_data[i : i + batch_size])
-            lv = masked_ce_loss(p, xb, yb, mb, cfg)
-            mx.eval(lv)
-            losses.append(float(lv.item()))
-        return float(np.mean(losses))
+        def eval_val(p: dict[str, Any]) -> float:
+            losses = []
+            for x0, xt, t, cm, rl, _ in fixed_val_batches:
+                lv = dllm_sft_loss(p, x0, xt, t, cm, rl, cfg)
+                mx.eval(lv)
+                losses.append(float(lv.item()))
+            return float(np.mean(losses))
+    else:
+        loss_and_grad = mx.value_and_grad(lambda p, x, y, m: masked_ce_loss(p, x, y, m, cfg))
+
+        def eval_val(p: dict[str, Any]) -> float:
+            losses = []
+            for i in range(0, min(len(val_data), 256), batch_size):
+                xb, yb, mb, _ = pad_batch(val_data[i : i + batch_size])
+                lv = masked_ce_loss(p, xb, yb, mb, cfg)
+                mx.eval(lv)
+                losses.append(float(lv.item()))
+            return float(np.mean(losses))
 
     init_val = eval_val(params)
     print(f"step      0/{total_steps}  init_val_loss={init_val:.4f} (ppl={math.exp(min(init_val, 20)):.2f})", flush=True)
@@ -646,19 +858,35 @@ def run_sft(
             idxs = batch_queue[b_cursor]
             b_cursor += 1
             batch = [train_data[i] for i in idxs]
-            xb, yb, mb, _ = pad_batch(batch)
-            win_toks += int(xb.size)
-
-            if kfac is not None and micro == 0:
-                cov_cap: dict[str, mx.array] = {}
-                lg_cov = mx.value_and_grad(lambda p, x, y, m: masked_ce_loss(p, x, y, m, cfg, cov_cap=cov_cap))
-                lv, gr = lg_cov(params, xb, yb, mb)
-                mx.eval(lv, gr, cov_cap)
-                kfac.update_cov(cov_cap)
-                cov_cap.clear()
+            if dllm_mode:
+                x0, xt, tb, cm, rl, _ = pad_batch_dllm(batch, mask_id=cfg.mask_token_id, rng=rng)
+                win_toks += int(xt.size)
+                if kfac is not None and micro == 0:
+                    cov_cap: dict[str, mx.array] = {}
+                    lg_cov = mx.value_and_grad(
+                        lambda p, a, b, c, d, e: dllm_sft_loss(p, a, b, c, d, e, cfg, cov_cap=cov_cap)
+                    )
+                    lv, gr = lg_cov(params, x0, xt, tb, cm, rl)
+                    mx.eval(lv, gr, cov_cap)
+                    kfac.update_cov(cov_cap)
+                    cov_cap.clear()
+                else:
+                    lv, gr = loss_and_grad(params, x0, xt, tb, cm, rl)
+                    mx.eval(lv, gr)
             else:
-                lv, gr = loss_and_grad(params, xb, yb, mb)
-                mx.eval(lv, gr)
+                xb, yb, mb, _ = pad_batch(batch)
+                win_toks += int(xb.size)
+
+                if kfac is not None and micro == 0:
+                    cov_cap = {}
+                    lg_cov = mx.value_and_grad(lambda p, x, y, m: masked_ce_loss(p, x, y, m, cfg, cov_cap=cov_cap))
+                    lv, gr = lg_cov(params, xb, yb, mb)
+                    mx.eval(lv, gr, cov_cap)
+                    kfac.update_cov(cov_cap)
+                    cov_cap.clear()
+                else:
+                    lv, gr = loss_and_grad(params, xb, yb, mb)
+                    mx.eval(lv, gr)
             loss_acc += float(lv.item()) / grad_accum
             if grad_acc is None:
                 grad_acc = gr
@@ -741,18 +969,29 @@ def run_sft(
 
     # Quick qualitative check on saved weights
     print("\n--- Post-SFT Chat Samples ---", flush=True)
-    lm = MLXCausalLM(out_path, preset=preset, dtype=mx.float16)
-    for q in ["Hi there! Who are you?", "What causes ocean tides?", "Give me three tips for learning to code."]:
-        prompt = f"{USER_PREFIX}{q}\n{ASST_PREFIX}"
-        ans = "".join(
-            d
-            for d, _, _ in lm.stream_generate(
-                prompt,
-                SamplingConfig(max_new_tokens=96, temperature=0.65, top_k=40, top_p=0.9, repetition_penalty=1.12, seed=0),
-                stop_strings=("\nUser:",),
+    if dllm_mode:
+        lm_d = MLXDiffusionLM(out_path, preset=preset, dtype=mx.float16)
+        dcfg = DiffusionConfig(gen_len=64, num_steps=32, block_size=32, temperature=0.65, top_k=40, top_p=0.9, repetition_penalty=1.18, seed=0)
+        for q in ["Hi there! Who are you?", "What causes ocean tides?", "Give me three tips for learning to code."]:
+            prompt = f"{USER_PREFIX}{q}\n{ASST_PREFIX}"
+            last_f = None
+            for f in lm_d.stream_diffuse(prompt, dcfg):
+                last_f = f
+            ans = lm_d.decode_clean_span(last_f.tokens) if last_f is not None else ""
+            print(f"User: {q}\nAssistant:{ans}\n", flush=True)
+    else:
+        lm = MLXCausalLM(out_path, preset=preset, dtype=mx.float16)
+        for q in ["Hi there! Who are you?", "What causes ocean tides?", "Give me three tips for learning to code."]:
+            prompt = f"{USER_PREFIX}{q}\n{ASST_PREFIX}"
+            ans = "".join(
+                d
+                for d, _, _ in lm.stream_generate(
+                    prompt,
+                    SamplingConfig(max_new_tokens=96, temperature=0.65, top_k=40, top_p=0.9, repetition_penalty=1.12, seed=0),
+                    stop_strings=("\nUser:",),
+                )
             )
-        )
-        print(f"User: {q}\nAssistant:{ans}\n", flush=True)
+            print(f"User: {q}\nAssistant:{ans}\n", flush=True)
 
     return {"init_val_loss": init_val, "best_val_loss": best_val, "out_path": out_path}
 

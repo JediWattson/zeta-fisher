@@ -429,3 +429,43 @@ assert len(h["loss"]) >= 2 and np.isfinite(h["loss"][-1]) and np.isfinite(h["eva
 """
     res = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True)
     assert res.returncode == 0, f"stderr:\n{res.stderr}\nstdout:\n{res.stdout}"
+
+
+def test_mlx_diffusion_lm_parity_and_sft_batching(tmp_path):
+    mx = pytest.importorskip("mlx.core")
+    from dataclasses import asdict
+    from zgng.jax_fsz.infer_mlx import MLXDiffusionLM, is_dllm_weights
+    from zgng.jax_fsz.sft_mlx import dllm_sft_loss, load_weights_dict, pad_batch_dllm
+    from zgng.jax_fsz.train import _flatten_tree_np
+
+    cfg = ModelConfig(**{**asdict(PRESETS["smoke"]), "is_dllm": True})
+    params = init_params(cfg, jax.random.PRNGKey(21))
+    params["time_fc2"] = jax.random.normal(jax.random.PRNGKey(22), params["time_fc2"].shape, dtype=jnp.float32) * 0.02
+    wpath = tmp_path / "smoke_dllm_weights.npz"
+    np.savez(wpath, **_flatten_tree_np({"params": params}))
+    assert is_dllm_weights(str(wpath))
+
+    toks = np.array([[1, 5, cfg.mask_token_id, 3, cfg.mask_token_id, 42, 7]], dtype=np.int32)
+    t_arr = np.array([0.45], dtype=np.float32)
+    jax_logits, _ = forward(params, jnp.asarray(toks), cfg, timesteps=jnp.asarray(t_arr), remat=False)
+    lm = MLXDiffusionLM(str(wpath), preset="smoke", dtype=mx.float32)
+    mlx_logits = lm.forward_all_logits(toks, t_arr)
+    np.testing.assert_allclose(mlx_logits, np.asarray(jax_logits), atol=2e-3, rtol=2e-3)
+
+    rng = np.random.default_rng(0)
+    ex1 = ([1, 2, 3, 4, 10, 11, 12, 13], [0, 0, 0, 0, 1, 1, 1, 1])
+    ex2 = ([5, 6, 7, 20, 21, 22], [0, 0, 0, 1, 1, 1])
+    x0, xt, tb, cm, rl, n_vis = pad_batch_dllm(
+        [ex1, ex2], mask_id=cfg.mask_token_id, rng=rng, pad_multiple=16, eot_pad_supervise=4
+    )
+    assert n_vis >= 2
+    assert np.all(np.asarray(cm)[0, :4] == 0.0)
+    assert np.all(np.asarray(cm)[1, :3] == 0.0)
+    assert np.array_equal(np.asarray(xt)[0, :4], [1, 2, 3, 4])
+
+    p_mlx = load_weights_dict(str(wpath), cfg)
+    cov_cap = {}
+    lv, gr = mx.value_and_grad(lambda p: dllm_sft_loss(p, x0, xt, tb, cm, rl, cfg, cov_cap=cov_cap))(p_mlx)
+    mx.eval(lv, gr, cov_cap)
+    assert np.isfinite(float(lv.item()))
+    assert "G:b0.q" in cov_cap and "A:b0.qkv" in cov_cap
