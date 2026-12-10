@@ -235,7 +235,7 @@ The full stack was ported to MLX for native Apple Silicon training:
   K-FAC update path with matched zero-based cosine LR schedule and grad clipping.
 - `data.py` — byte-level WikiText-2 (vocab 256) and 16k-vocab word-level WikiText-2.
 - `bench.py` — optimizer comparison + post-training pruning benchmark harness.
-- `tests/test_mlx_fsz.py` — 16 tests covering per-example gradient correctness,
+- `tests/test_mlx_fsz.py` — 18 tests covering per-example gradient correctness,
   Fisher symmetry/PSD, exact clone-head Schur compensation, capture/injection
   numerical identity, exact custom-VJP parameter gradients and cotangents,
   covariance scaling/EMA initialization, relative damping and GPU preconditioner
@@ -461,3 +461,299 @@ doubling width `256 → 512` and depth `6 → 8` lowers AdamW's maximum stable L
    at shared `lr=1e-3` (−0.065 nats), whereas giving AdamW a dedicated LR sweep
    restores a narrow `0.020`-nat AdamW wall-clock edge (note K-FAC itself was
    not swept below `1e-3`).
+
+### Diffusion-model probe: tiny unconditional MNIST DiT (0.84M params)
+
+**Motivation and scope.** `src/zgng/mlx_fsz/diffusion.py` adds a minimal
+diffusion-model testbed: unconditional MNIST images in `[-1,1]`, DDPM forward
+noising (`T=1000`, linear beta `1e-4 → 0.02`), epsilon-prediction MSE, and a
+tiny non-causal diffusion transformer (`patch_size=4` → 49 tokens of dimension
+16, `d_model=128`, 4 heads, 4 layers, `d_ff=512`, sinusoidal time embedding).
+This is a DiT-style linear/attention model, not a convolutional U-Net or a
+pretrained latent-diffusion model. All linear projections are K-FAC-tracked:
+patch input, both time-MLP layers, attention q/k/v/o, MLP fc1/fc2, and the
+output head; only positional embeddings use the Adam fallback. The model has
+**836,880 parameters**.
+
+The benchmark uses paired seeds/initializations/data order, batch 64, cosine LR
+with warmup 100, weight decay 0.01, `eig_freq=25`, `cov_freq=1`, relative
+damping 0.05, and a fixed validation object: the same 256 MNIST test images,
+timesteps, and noise realizations for every arm. Zero noise prediction has
+MSE **1.00238** on this object. Reported timestep bins show that most remaining
+error is at low noise levels; high-noise bins are nearly solved by all methods.
+
+**Important Fisher caveat.** This is the same *empirical-loss* K-FAC used in
+the LM experiments: `G` covariances are measured from cotangents of the actual
+DDPM regression residuals. For epsilon prediction under an explicit unit-
+Gaussian noise model, the true predictive-Fisher output covariance would be
+isotropic and would require model/score-sample covariance estimation rather
+than residual covariance. Thus this experiment tests K-FAC as a practical
+curvature preconditioner for diffusion training, not an exact diffusion
+natural-gradient method.
+
+#### Fixed `lr=1e-3` comparison (500 steps, 2 seeds)
+
+This first comparison uses the LR initially inherited from the small-LM setup;
+it is **not** the independently tuned comparison below.
+
+| Method | Fixed eval MSE (mean ± sd) | sec/step |
+|---|---:|---:|
+| `adamw` | 0.073027 ± 0.000405 | 0.0207 |
+| `input_white_s100` | 0.066726 ± 0.000239 | 0.0333 |
+| `kfac_s050` | 0.062403 ± 0.000109 | 0.0424 |
+| `kfac_adaptive` (`s_mean≈0.781`) | **0.061006 ± 0.000068** | 0.0443 |
+
+At this shared LR the result is a clear replicated step-wise K-FAC win.
+However, a coarse seed-0 LR scan showed that `1e-3` is far from AdamW's optimum
+in this short-horizon diffusion regime, so the fixed-LR table is not strong
+evidence by itself.
+
+#### Coarse independently tuned comparison (500 steps, 2 seeds)
+
+Seed-0 scans of AdamW/full K-FAC over `3e-4, 1e-3, 3e-3, 1e-2, 3e-2, 1e-1`
+found broad U-shaped LR curves: AdamW was best at `3e-2` among scanned values,
+while full K-FAC was best at `1e-2` and degraded sharply at `3e-2`. Input
+whitening was compared at `1e-3, 1e-2, 3e-2` and was also best at `1e-2`.
+Replicated runs at those coarse optima give:
+
+| Method (500 steps) | LR | Fixed eval MSE (mean ± sd) | Mean train wall time |
+|---|---:|---:|---:|
+| `adamw` | `3e-2` | 0.056763 ± 0.002492 | 9.6 s |
+| `input_white_s100` | `1e-2` | 0.053006 ± 0.001107 | 16.0 s |
+| `kfac_s050` | `1e-2` | 0.047995 ± 0.000166 | 20.2 s |
+| `kfac_s100` | `1e-2` | **0.047821 ± 0.000237** | 20.0 s |
+| `kfac_adaptive` (`s_mean≈0.787`) | `1e-2` | 0.049757 ± 0.000581 | 19.9 s |
+
+Seed-paired full-K-FAC improvements at matched steps are therefore real but
+modest after tuning: `kfac_s100` beats tuned AdamW by **0.00735/0.01054 MSE**
+on seeds 0/1 and beats input-only whitening by **0.00457/0.00580 MSE**. The
+gains are concentrated in hard low-noise bins: mean `t0-200` MSE is 0.1595 for
+tuned AdamW, 0.1501 for input whitening, and 0.1317 for `kfac_s100`.
+
+**Time-matched controls.** Because this model is tiny, K-FAC costs about
+**2.1×** AdamW per step. Giving tuned AdamW 1000 steps (mean 21.0 s, matching
+or slightly exceeding the ~20 s used by 500 K-FAC steps) reaches **0.047383 ±
+0.000138**, slightly better than `kfac_s100` at 500 steps (**0.047821**).
+Input whitening at 625 steps (mean 19.2 s) reaches **0.049257 ± 0.000080**, so
+full K-FAC retains a small wall-clock advantage over the input-only control,
+but not over plain tuned AdamW.
+
+Representative reproduction commands:
+
+```bash
+.venv/bin/python -m zgng.mlx_fsz.diffusion_bench --steps 500 --seeds 2 \
+  --optimizers kfac_s050,kfac_s100,kfac_adaptive --lr 1e-2 \
+  --out_json tuned_kfac_lr1e-2_s500.json
+.venv/bin/python -m zgng.mlx_fsz.diffusion_bench --steps 1000 --seeds 2 \
+  --optimizers adamw --lr 3e-2 --out_json tuned_adamw_lr3e-2_s1000.json
+```
+
+**Diffusion-specific interpretation, honestly scoped:**
+
+1. **K-FAC does transfer mechanically to diffusion-transformer training**:
+   covariance capture, exact cotangents, adaptive tempering, and Adam-grafted
+   updates all work end-to-end on the denoising objective.
+2. **There is a replicated step-efficiency gain even after coarse independent
+   LR tuning** (−0.0090 mean MSE vs tuned AdamW for `kfac_s100`; −0.0052 mean
+   MSE beyond input-only whitening).
+3. **There is no wall-clock win over tuned AdamW at this tiny scale** because
+   AdamW is unusually cheap here and can simply take ~2.1× as many steps.
+4. **Spectral-zeta tempering is not yet supported on diffusion** in the way it
+   is on LM training: at the tuned high-LR setting `s=1.0` and `s=0.5` are
+   effectively tied (0.047821 vs 0.047995), while the current adaptive rule
+   (`s≈0.787`) is worse (0.049757). The earlier adaptive win at `lr=1e-3` may
+   therefore be regime/LR-dependent rather than a robust diffusion effect.
+5. **A large part of the benefit is input covariance whitening**, but not all
+   of it: at matched steps input whitening explains ~42% of the tuned AdamW→
+   full-K-FAC gap; the output-cotangent `G` factors account for the remainder
+   in this implementation.
+
+Remaining diffusion-specific controls before making stronger claims:
+predictive-score/true-Fisher covariance estimation rather than residual
+empirical Fisher, sample-quality evaluation (DDPM/DDIM samples and FID rather
+than denoising MSE alone), a train-heldout validation split rather than using
+the MNIST test split as the validation object, longer-horizon and larger-DiT
+scaling, and convolution-aware K-FAC for U-Net architectures.
+
+### Masked-diffusion language-model probe: byte-level WikiText-2 dLLM (0.89M params)
+
+**Architecture and objective.** `src/zgng/mlx_fsz/dllm.py` adds a small
+masked-diffusion language model in the MDLM/LLaDA family rather than a
+continuous-image DiT. Clean sequences are length-128 byte-level WikiText-2
+chunks. The clean vocabulary is the 256 byte values; token id 256 is an
+absorbing `[MASK]` state. During training each sequence draws a masking rate
+`t` via MDLM-style per-batch stratified uniform sampling on `[0.01, 1.0]`, and
+each position is independently replaced by `[MASK]` with probability `t`. For
+the linear masking schedule the simplified masked-diffusion objective is
+
+```text
+L = mean_{batch,position} [ 1{z_i = MASK} / t * CE(p_theta(x0_i | x_t), x0_i) ].
+```
+
+The denoiser is a bidirectional RoPE transformer (`d_model=128`, 4 heads,
+4 layers, `d_ff=512`, `mx.fast.rope` rotary attention, sinusoidal continuous-time
+embedding plus a two-layer time MLP, output logits over the 256 clean bytes). It
+has **892,288 parameters**. K-FAC tracks all transformer q/k/v/o and MLP
+linears, both time-MLP layers, and the output head; token embeddings use the
+Adam fallback.
+
+**Why RoPE was critical (earlier `pos_emb` plateau falsified).** An initial
+prototype used random learned absolute positional embeddings (`--no_rope`,
+908,672 params) without rotary encoding. Because a masked slot receives only
+`[MASK]` in its residual stream, bidirectional attention must locate relative
+neighbors (`i-1`, `i+1`) immediately to beat unigram entropy. Without RoPE,
+1000 steps of tuned AdamW (`lr=2e-3`) stalled at **3.1558 nats** on WikiText-2
+`valid`—only 0.013 nats below the byte-unigram baseline (**3.1688 nats**)—making
+any optimizer comparison on that backbone meaningless. Switching to RoPE (same
+depth, width, data, and loss) drops 1000-step AdamW to **2.2443 ± 0.0110 nats**
+(−0.925 nats below unigram, well past the ~2.64 center-trigram diagnostic).
+
+**Validation & LR-tuning protocol.** Training uses the exact independent
+Bernoulli forward process with per-batch stratified `t`. Validation uses a fixed
+256-example object with stratified masking rates and fixed-count masks
+(`k = max(1, round(128t))`) paired with the exact realized masking fraction
+`t_eff = k / 128`, eliminating both zero-mask rows and small-`t` rounding bias.
+To avoid validation-split leakage, per-optimizer LR scans (1000 steps, seed 0)
+were run on a **train-heldout split** (the last 200k bytes of WikiText-2
+`train`), reserving WikiText-2 `valid` strictly for the 3-seed evaluation below.
+
+Held-out LR scans (1000 steps, seed 0; `heldout` unigram baseline 3.1325):
+- `adamw`: `3e-4→2.380`, `6e-4→2.255`, `1e-3→2.246`, **`2e-3→2.237`**, `3e-3→2.270`, `6e-3→2.451`, `1e-2→2.810`
+- `input_white_s100`: `3e-4→2.768`, `6e-4→2.564`, `1e-3→2.430`, `3e-3→2.309`, **`6e-3→2.245`**, `1e-2→2.334`, `2e-2→2.582`
+- `kfac_s050`: `3e-4→2.356`, `6e-4→2.224`, `1e-3→2.147`, `3e-3→2.104`, **`6e-3→2.104`**, `1e-2→2.156`
+- `kfac_s100`: `3e-4→3.116`, `6e-4→2.865`, `1e-3→2.380`, `3e-3→2.144`, **`6e-3→2.109`**, `1e-2→2.168`
+- `kfac_adaptive`: `1e-3→2.264`, **`3e-3→2.078`**, `6e-3→2.107`, `1e-2→2.089`
+
+#### Replicated comparison on WikiText-2 `valid` (1000 steps, 3 seeds, warm sequential timing)
+
+All runs use batch 32, cosine LR with warmup 100, weight decay 0.1,
+`eig_freq=25`, `cov_freq=1`, relative damping 0.05, and paired
+seeds/initializations/data orders, run strictly sequentially after a 10-step
+Metal warmup (giving flat per-seed timings).
+
+| Method | LR | `valid` masked CE (mean ± sd) | Seeds (0 / 1 / 2) | Wall time | sec/step |
+|---|---:|---:|---|---:|---:|
+| `adamw` (`--no_rope`, 1 seed) | `2e-3` | 3.1558 | 3.1558 | 26.8 s | 0.0268 |
+| `adamw` | `2e-3` | 2.2443 ± 0.0110 | 2.2540 / 2.2324 / 2.2464 | 27.2 s | 0.0272 |
+| `input_white_s100` | `6e-3` | 2.2869 ± 0.0159 | 2.3053 / 2.2788 / 2.2767 | 41.5 s | 0.0415 |
+| `kfac_s050` | `6e-3` | 2.1105 ± 0.0363 | 2.0968 / 2.0831 / 2.1516 | 54.9 s | 0.0549 |
+| **`kfac_s100`** | **`6e-3`** | **2.1070 ± 0.0455** | **2.0668 / 2.0978 / 2.1565** | **54.4 s** | **0.0544** |
+| `kfac_adaptive` (`s_mean≈0.840`) | `3e-3` | 2.1260 ± 0.0460 | 2.1018 / 2.0971 / 2.1790 | 51.9 s | 0.0519 |
+
+**Matched-step findings:**
+1. **Substantial replicated step-efficiency gain:** full K-FAC beats tuned AdamW
+   on all 3 seeds by **−0.1373 nats** (`kfac_s100`: −0.1872 / −0.1346 / −0.0900)
+   and **−0.1338 nats** (`kfac_s050`: −0.1572 / −0.1494 / −0.0948). Gains appear
+   in every noise bin and are largest at low-noise infilling (`t0.0–0.2`: AdamW
+   1.5763 → `kfac_s100` **1.3421**, −0.234 nats; `t0.8–1.0`: 2.9544 → 2.9253).
+2. **Input-only whitening hurts; output-cotangent `G` carries the entire win:**
+   `input_white_s100` (`2.2869`) is **worse than plain AdamW (`2.2443`) on all 3
+   seeds** (+0.0426 nats), whereas adding output-side `G` preconditioning flips
+   that into a −0.180-nat gain over input whitening. Unlike the earlier stalled
+   `pos_emb` probe, whitening mixed `[MASK]`/content inputs without `G`
+   curvature alignment does not help on a working dLLM.
+3. **Spectral tempering is not a win at tuned LR, though `s=0.5` is more
+   LR-robust:** at `lr=6e-3`, `kfac_s100` (`2.1070`) and `kfac_s050` (`2.1105`)
+   are effectively tied, while `kfac_adaptive` (`2.1260`) slightly trails both.
+   However, at low LRs untempered `kfac_s100` is brittle (`3.116` at `3e-4` vs
+   `2.356` for `kfac_s050`).
+
+**Clean time-matched controls (3 seeds, `valid`, ~55 s budget):**
+
+| Method | Steps | LR | `valid` masked CE (mean ± sd) | Seeds (0 / 1 / 2) | Wall time |
+|---|---:|---:|---:|---|---:|
+| **`adamw` (time-matched)** | **2000** | **`2e-3`** | **2.0831 ± 0.0087** | **2.0914 / 2.0740 / 2.0839** | **55.2 s** |
+| `kfac_s100` | 1000 | `6e-3` | 2.1070 ± 0.0455 | 2.0668 / 2.0978 / 2.1565 | 54.4 s |
+| `kfac_s050` | 1000 | `6e-3` | 2.1105 ± 0.0363 | 2.0968 / 2.0831 / 2.1516 | 54.9 s |
+| `input_white_s100` (time-matched) | 1320 | `6e-3` | 2.2199 ± 0.0374 | 2.1942 / 2.2628 / 2.2026 | 55.0 s |
+
+Because CPU-covariance + `eigh` K-FAC costs **2.00×** AdamW per step at this
+tiny 0.89M scale, 2000-step time-matched AdamW (`2.0831 ± 0.0087`, 55.2 s)
+narrowly edges out 1000-step CPU-`eigh` `kfac_s100` (`2.1070 ± 0.0455`,
++0.0239 nats).
+
+#### Wall-clock optimization: fused GPU covariances + Cholesky / Newton-Schulz (`2.00× → 1.34×` step cost)
+
+Profiling `KFACZetaMLX` showed that ~85% of the `27.2 ms/step` overhead came
+from three implementation bottlenecks rather than K-FAC math:
+1. CPU covariance accumulation (`cov_device="cpu"`, ~17.6 ms/step);
+2. four separate `mx.eval()` CPU–GPU sync barriers per step; and
+3. calling float64 `np.linalg.eigh` (`~134 ms` per refresh) even when `s=1.0`
+   only needs an SPD inverse and `s=0.5` only needs an inverse square root.
+
+`KFACZetaMLX` (`inv_mode="auto"` with `cov_device="gpu"`) and the shared
+`kfac_step_update` loop now:
+- keep `A` and `G` EMAs on GPU via single PSD Gram matmuls (note: splitting
+  bias-augmented `A` into separate Metal GEMM `X^T X` and `mean(X)` kernels was
+  rejected after unit testing caught `-7e-4` indefinite Schur-complement
+  eigenvalues from mixed precision paths);
+- fuse `loss_and_grad → clip_grad_norm → update_A/G → precondition →
+  apply_directions` into **one `mx.eval()` per step** on the 24/25 non-refresh
+  steps (and skip capture VJPs on non-`cov_freq` steps);
+- replace `np.linalg.eigh` on unit-trace-normalized damped factors with
+  `mx.linalg.cholesky_inv` for `s=1.0` (~18.7× faster, `<2e-5` rel error vs
+  `eigh` on CPU covariances) and 12-step GPU coupled Newton-Schulz for `s=0.5`
+  (`<2e-2` GPU direction rel error, automatic fallback to `eigh` if non-finite).
+
+Three dLLM-specific mathematical modifications were also tested on the
+`heldout` split (1000 steps, seeds 0 and 2) and **rejected** because none
+improved mean held-out loss over baseline fast K-FAC (`2.1444`):
+restricting `A_head` to masked tokens (`2.1690`), analytic categorical
+`G_head = diag(p̄) - P^T P / M` (`2.1563`), and rescaling captured cotangents by
+the global grad-clip factor (`2.1531`). A two-seed `heldout` check of `s=0.5`
+at `lr=4e-3` (center of the `[3e-3, 6e-3]` plateau) lowered seed-2 variance
+(`2.1197` mean across seeds 0 and 2), so both `lr=6e-3` and `lr=4e-3` were
+evaluated on `valid`.
+
+**Fast K-FAC 3-seed wall-clock comparison on WikiText-2 `valid` (~37–40 s budget):**
+
+| Method | Steps | LR | `valid` masked CE (mean ± sd) | Seeds (0 / 1 / 2) | Wall time | Ratio vs AdamW/step |
+|---|---:|---:|---:|---|---:|---:|
+| `adamw` (matched-step) | 1000 | `2e-3` | 2.2443 ± 0.0110 | 2.2540 / 2.2324 / 2.2464 | 27.2 s | 1.00× |
+| `adamw` (time-matched) | 1400 | `2e-3` | 2.1534 ± 0.0194 | 2.1718 / 2.1331 / 2.1553 | 39.9 s | 1.00× |
+| `input_white_s100` (fast, TM) | 1140 | `6e-3` | 2.2307 ± 0.0060 | 2.2374 / 2.2290 / 2.2257 | 39.5 s | 1.23× |
+| `kfac_s100` (fast Cholesky) | 1000 | `6e-3` | 2.1142 ± 0.0335 | 2.0775 / 2.1222 / 2.1430 | 36.5 s | 1.34× |
+| `kfac_s050` (fast NS) | 1000 | `6e-3` | 2.0993 ± 0.0151 | 2.1141 / 2.0839 / 2.0998 | 38.1 s | 1.40× |
+| **`kfac_s050` (fast NS)** | **1000** | **`4e-3`** | **2.0855 ± 0.0264** | **2.0920 / 2.0565 / 2.1081** | **36.7 s** | **1.35×** |
+
+Cutting step cost from `2.00×` to `1.34–1.40×` flips the wall-clock outcome
+decisively: **every fast K-FAC arm beats generously time-matched 1400-step
+AdamW (`39.9 s`, `2.1534`) on all 3 seeds**—by **−0.0392 nats** (`kfac_s100`
+`6e-3`: −0.0944 / −0.0110 / −0.0123), **−0.0542 nats** (`kfac_s050` `6e-3`:
+−0.0577 / −0.0493 / −0.0555), and **−0.0679 nats** (`kfac_s050` `4e-3`:
+−0.0799 / −0.0766 / −0.0473). Notably, 1000-step fast `kfac_s050` (`4e-3`,
+`36.7 s`, `2.0855`) matches 2000-step AdamW (`55.2 s`, `2.0831`) in **33% less
+wall-clock time**, while mild tempering (`s=0.5`) also halves seed variance
+relative to `s=1.0` at `lr=6e-3` (`0.0151` vs `0.0335`).
+
+**dLLM-specific caveats:**
+
+1. This is empirical-loss K-FAC, not full-network predictive Fisher (an
+   analytic predictive-Fisher replacement on `G_head` alone was neutral on
+   `heldout`).
+2. `A` averages over all positions while `G` receives nonzero cotangents only
+   at masked positions; restricting `A_head` alone hurt conditioning on
+   `heldout`, though deeper block-level effects remain unstudied.
+3. No AdaLN-Zero conditioning, BPE/word tokenization, larger-scale width
+   scaling, or iterative-unmasking generation evaluation is included yet;
+   validation measures fixed-mask denoising CE only.
+
+Representative reproduction commands:
+
+```bash
+# Fast GPU + Newton-Schulz / Cholesky 3-seed valid runs
+.venv/bin/python -m zgng.mlx_fsz.dllm_bench --steps 1000 --seeds 3 \
+  --eval_split valid --optimizers kfac_s050 --lr 4e-3 \
+  --cov_device gpu --inv_mode auto --out_json fast_valid_s1000_kfac_s050_lr4e-3.json
+.venv/bin/python -m zgng.mlx_fsz.dllm_bench --steps 1000 --seeds 3 \
+  --eval_split valid --optimizers kfac_s100 --lr 6e-3 \
+  --cov_device gpu --inv_mode auto --out_json fast_valid_s1000_kfac_s100_lr6e-3.json
+# Time-matched AdamW control (~39.9 s vs 36.5-38.1 s K-FAC)
+.venv/bin/python -m zgng.mlx_fsz.dllm_bench --steps 1400 --seeds 3 \
+  --eval_split valid --optimizers adamw --lr 2e-3 \
+  --out_json fast_valid_tm_adamw_lr2e-3_s1400.json
+```
+
+Remaining dLLM controls before stronger claims: AdaLN-Zero time conditioning,
+BPE/word vocabularies, width scaling, longer training horizons, and
+iterative-unmasking generation quality.

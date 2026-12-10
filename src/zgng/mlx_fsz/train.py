@@ -46,6 +46,26 @@ def apply_directions(model, dirs, lr, weight_decay):
     model.update(new)
 
 
+def kfac_step_update(model, kfac, loss, grads, cap, step, cur_lr, weight_decay):
+    """Apply one K-FAC step, fusing GPU covariance + parameter updates."""
+    if kfac.cov_device == "gpu":
+        cov_arrays = kfac.process_step(cap, step, lazy=True)
+        cap.clear()
+        if cov_arrays and kfac.needs_refresh(cur_lr, step):
+            mx.eval(*cov_arrays)
+            cov_arrays = []
+        dirs = kfac.precondition(model, grads, cur_lr, step)
+        apply_directions(model, dirs, cur_lr, weight_decay)
+        mx.eval(loss, model.parameters(), kfac.adam_m, kfac.adam_v, *cov_arrays)
+    else:
+        mx.eval(loss, grads)
+        kfac.process_step(cap, step)
+        cap.clear()
+        dirs = kfac.precondition(model, grads, cur_lr, step)
+        apply_directions(model, dirs, cur_lr, weight_decay)
+        mx.eval(model.parameters(), kfac.adam_m, kfac.adam_v)
+
+
 def train_lm(model, train_data, *, steps, batch_size, seq_len, lr=3e-3,
              weight_decay=0.1, warmup=100, clip_norm=1.0, seed=0,
              optimizer_name="adamw", log_every=100, eval_data=None,
@@ -64,11 +84,15 @@ def train_lm(model, train_data, *, steps, batch_size, seq_len, lr=3e-3,
                                                bias_correction=adam_bias_correction)
 
     cap = {}
-    def loss_fn(m, x, y):
+    def loss_fn_cap(m, x, y):
         cap.clear()
-        return cross_entropy_loss(m(x, cap=cap if use_kfac else None), y)
+        return cross_entropy_loss(m(x, cap=cap), y)
 
-    loss_and_grad = nn.value_and_grad(model, loss_fn)
+    def loss_fn_plain(m, x, y):
+        return cross_entropy_loss(m(x, cap=None), y)
+
+    lag_cap = nn.value_and_grad(model, loss_fn_cap)
+    lag_plain = nn.value_and_grad(model, loss_fn_plain)
 
     history = {"loss": [], "step": [], "eval_loss": [], "eval_step": [],
                "sec_per_step": None}
@@ -76,18 +100,13 @@ def train_lm(model, train_data, *, steps, batch_size, seq_len, lr=3e-3,
     for step in range(1, steps + 1):
         xb, yb = sample_batch(train_data, batch_size, seq_len, rng)
         cur_lr = float(lr_sched(step - 1))  # match MLX Optimizer's zero-based step
-        loss, grads = loss_and_grad(model, xb, yb)
+        do_cap = use_kfac and kfac.should_update_cov(step)
+        loss, grads = (lag_cap if do_cap else lag_plain)(model, xb, yb)
         if clip_norm is not None:
             grads, _ = optim.clip_grad_norm(grads, clip_norm)
         if use_kfac:
-            mx.eval(loss, grads)  # realize capture arrays
-            kfac.process_step(cap, step)
-            # Covariance EMAs are concrete after process_step; release the
-            # large per-step capture tensors before preconditioning.
-            cap.clear()
-            grads = kfac.precondition(model, grads, cur_lr, step)
-            apply_directions(model, grads, cur_lr, weight_decay)
-            mx.eval(model.parameters(), kfac.adam_m, kfac.adam_v)
+            kfac_step_update(model, kfac, loss, grads, cap, step, cur_lr,
+                             weight_decay)
         else:
             optimizer.update(model, grads)
             mx.eval(model.parameters(), optimizer.state)

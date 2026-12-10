@@ -6,6 +6,8 @@ This repository uses a `src/` Python layout.
 .venv/bin/python -m pytest
 .venv/bin/python -m zgng.benchmarks --config configs/xor_smoke.json --output results/xor_smoke
 .venv/bin/python scripts/build_dashboard.py results/xor_smoke results/xor_smoke/dashboard.html
+.venv/bin/python -m pytest tests/test_mlx_diffusion.py -q
+.venv/bin/python -m pytest tests/test_mlx_dllm.py -q
 ```
 
 If dependencies are not installed, use Python 3.12 and install the project in editable mode:
@@ -32,3 +34,5 @@ Benchmark outputs are intentionally written under `results/` and are gitignored 
 - 227.8M-param model trains fp32 AdamW on this M5/16GB at peak 5.5 GB, ~0.8 s/step (batch 4x256).
 - Optimizer comparison benchmark: `.venv/bin/python -m zgng.mlx_fsz.bench --mode all --steps 1500 --seeds 2` (logs to `results/mlx_fsz_bench.log`).
 - 25.7M scaling benchmark (requires width-scaled `--lr 1e-3`; `--lr 3e-3` collapses 25.7M AdamW to bigram entropy): `.venv/bin/python -m zgng.mlx_fsz.bench --mode opt --steps 1500 --seeds 2 --d_model 512 --n_layers 8 --d_ff 2048 --lr 1e-3 --eig_freq 100 --cov_freq 1 --cov_device gpu --optimizers adamw,input_white_s100,kfac_s050,kfac_adaptive --out_json scale25m_byte.json`.
+- Byte-level masked-diffusion LM benchmark: `.venv/bin/python -m zgng.mlx_fsz.dllm_bench --steps 1000 --seeds 3 --eval_split valid --optimizers kfac_s050 --lr 4e-3`.
+- Fast K-FAC refresh (`KFACZetaMLX(..., cov_device="gpu", inv_mode="auto")`): fuses GPU covariance EMAs + parameter updates into a single `mx.eval()` per step and uses CPU `mx.linalg.cholesky_inv` (`s=1.0`) or 12-step GPU coupled Newton-Schulz (`s=0.5`) on unit-trace-normalized damped factors. Keep `_input_covariance` as a single `[X, 1]^T [X, 1]` Gram matmul: splitting `X^T X` (Metal GEMM) and `mean(X)` (Metal reduction) mixes fp32 rounding paths and can yield ~`-7e-4` negative Schur-complement eigenvalues.

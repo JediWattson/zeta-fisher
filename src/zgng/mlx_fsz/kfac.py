@@ -35,7 +35,7 @@ def zeta_stats_np(log_lam):
 
 
 def param_path(key):
-    """Map capture key -> path into model parameter tree."""
+    """Map transformer capture key -> path into model parameter tree."""
     if key == "head":
         return ("head",)
     parts = key.split(".")  # b{l}.attn.q / b{l}.mlp.fc1
@@ -43,16 +43,36 @@ def param_path(key):
     return ("blocks", l, parts[1], PROJ_NAMES[parts[2]])
 
 
+def model_param_path(model, key):
+    """Map a capture key using a model-provided override when available."""
+    if hasattr(model, "linear_path"):
+        return model.linear_path(key)
+    return param_path(key)
+
+
 def flat_path(path):
     return ".".join(str(p) for p in path)
 
 
 def _input_covariance(x):
-    """Bias-augmented input covariance computed without copying activations."""
+    """Bias-augmented input covariance via a single PSD Gram matmul."""
     flat = x.reshape(-1, x.shape[-1])
     augmented = mx.concatenate(
         [flat, mx.ones((flat.shape[0], 1), dtype=flat.dtype)], axis=1)
     return (augmented.T @ augmented) / flat.shape[0]
+
+
+def _ns_inv_sqrt(mat, iters=12):
+    """Coupled Newton-Schulz inverse square root for unit-trace SPD matrices."""
+    norm = mx.maximum(mx.sqrt(mx.sum(mat * mat)), 1e-12)
+    y = mat / norm
+    ident = mx.eye(mat.shape[0], dtype=mat.dtype)
+    z = ident
+    for _ in range(iters):
+        t = 0.5 * (3.0 * ident - z @ y)
+        y = y @ t
+        z = t @ z
+    return z / mx.sqrt(norm)
 
 
 def _output_cotangent_covariance(g):
@@ -77,19 +97,22 @@ class KFACZetaMLX:
                  min_s=0.35, max_s=1.0, damping=0.05, damping_mode="relative",
                  ema_decay=0.95, eig_freq=25, cov_freq=1, betas=(0.9, 0.999),
                  adam_eps=1e-8, max_out_dim=4096, input_only=False,
-                 cov_device="cpu", eig_dtype="float64"):
+                 cov_device="cpu", eig_dtype="float64", inv_mode="auto"):
         if damping_mode not in ("relative", "absolute"):
             raise ValueError(f"unknown damping_mode: {damping_mode}")
         if cov_device not in ("cpu", "gpu"):
             raise ValueError(f"unknown cov_device: {cov_device}")
+        if inv_mode not in ("auto", "eigh", "fast"):
+            raise ValueError(f"unknown inv_mode: {inv_mode}")
         # Skip linears whose Kronecker factor dimension exceeds max_out_dim
         # (e.g. a 16k-vocab LM head with 16000^2 G). Both in_dim and out_dim
         # are checked so fc1/fc2 stay symmetric if d_ff ever exceeds max_out_dim.
         self.keys = []
         self.skipped_keys = []
         self.out_dims = {}
+        self._param_keys = []
         for k in model.linear_keys():
-            path = param_path(k)
+            path = model_param_path(model, k)
             node = model
             for p in path:
                 node = node[p] if isinstance(node, (list, tuple)) else getattr(node, p)
@@ -98,6 +121,11 @@ class KFACZetaMLX:
             if out_dim <= max_out_dim and max_factor_dim <= max_out_dim:
                 self.keys.append(k)
                 self.out_dims[k] = out_dim
+                self._param_keys.append((
+                    k,
+                    flat_path(path + ("weight",)),
+                    flat_path(path + ("bias",)),
+                ))
             else:
                 self.skipped_keys.append(k)
         self.s = s
@@ -113,6 +141,7 @@ class KFACZetaMLX:
         self.b1, self.b2 = betas
         self.adam_eps = adam_eps
         self.cov_device = cov_device
+        self.inv_mode = inv_mode
         if eig_dtype not in ("float32", "float64"):
             raise ValueError(f"unknown eig_dtype: {eig_dtype}")
         self.eig_dtype = np.float32 if eig_dtype == "float32" else np.float64
@@ -130,7 +159,20 @@ class KFACZetaMLX:
         self.last_stats = {}
 
     # ---- covariance capture -------------------------------------------------
-    def update_A(self, cap):
+    def should_update_cov(self, step):
+        return step % self.cov_freq == 0 or step == 1
+
+    def needs_refresh(self, lr, step):
+        if lr == 0.0:
+            return False
+        need_bootstrap = (not self._warmup_refreshed
+                          and self.eig_freq > 25
+                          and self.a_count >= 20)
+        return (self._last_eig_step is None
+                or need_bootstrap
+                or (step - self._last_eig_step) >= self.eig_freq)
+
+    def update_A(self, cap, lazy=False):
         self.a_count += 1
         # q/k/v projections of the same attention block receive the identical
         # input tensor, so compute one covariance and share one EMA buffer
@@ -148,15 +190,18 @@ class KFACZetaMLX:
                 prev = self.state[canon]["A"]
                 cand = ((1.0 - self.decay) * cov_mx if prev is None
                         else self.decay * prev + (1.0 - self.decay) * cov_mx)
-                ok = mx.all(mx.isfinite(cov_mx))
-                updated = (mx.where(ok, cand, prev) if prev is not None
-                           else mx.where(ok, cand, mx.zeros_like(cand)))
+                if lazy:
+                    updated = cand
+                else:
+                    ok = mx.all(mx.isfinite(cov_mx))
+                    updated = (mx.where(ok, cand, prev) if prev is not None
+                               else mx.where(ok, cand, mx.zeros_like(cand)))
                 for k in groups[canon]:
                     self.state[k]["A"] = updated
                 to_eval.append(updated)
-            if to_eval:
+            if to_eval and not lazy:
                 mx.eval(*to_eval)
-            return
+            return to_eval
         with _cpu_covariance_device():
             canon_covs = {canon: _input_covariance(x) for canon, x in unique.values()}
             mx.eval(*canon_covs.values())
@@ -170,11 +215,12 @@ class KFACZetaMLX:
                            else self.decay * prev + (1.0 - self.decay) * cov)
                 for k in groups[canon]:
                     self.state[k]["A"] = updated
+        return []
 
-    def update_G(self, cap):
+    def update_G(self, cap, lazy=False):
         """EMA-update G from exact cotangents captured in the training backward."""
         if self.input_only:
-            return
+            return []
         self.g_count += 1
         if self.cov_device == "gpu":
             to_eval = []
@@ -183,14 +229,17 @@ class KFACZetaMLX:
                 prev = self.state[k]["G"]
                 cand = ((1.0 - self.decay) * cov_mx if prev is None
                         else self.decay * prev + (1.0 - self.decay) * cov_mx)
-                ok = mx.all(mx.isfinite(cov_mx))
-                updated = (mx.where(ok, cand, prev) if prev is not None
-                           else mx.where(ok, cand, mx.zeros_like(cand)))
+                if lazy:
+                    updated = cand
+                else:
+                    ok = mx.all(mx.isfinite(cov_mx))
+                    updated = (mx.where(ok, cand, prev) if prev is not None
+                               else mx.where(ok, cand, mx.zeros_like(cand)))
                 self.state[k]["G"] = updated
                 to_eval.append(updated)
-            if to_eval:
+            if to_eval and not lazy:
                 mx.eval(*to_eval)
-            return
+            return to_eval
         with _cpu_covariance_device():
             covs = [(k, _output_cotangent_covariance(cap[k + ".grad"]))
                     for k in self.keys]
@@ -203,9 +252,99 @@ class KFACZetaMLX:
                 st = self.state[k]
                 st["G"] = ((1 - self.decay) * cov if st["G"] is None
                            else self.decay * st["G"] + (1 - self.decay) * cov)
+        return []
 
-    # ---- eigensystem refresh ------------------------------------------------
+    # ---- eigensystem / inverse refresh --------------------------------------
+    def _use_fast_refresh(self):
+        if self.adaptive or self.s not in (0.5, 1.0):
+            return False
+        if self.inv_mode == "fast":
+            return True
+        return self.inv_mode == "auto" and self.cov_device == "gpu"
+
+    def _refresh_fast(self):
+        """Fast preconditioner refresh via Cholesky (s=1) or Newton-Schulz (s=0.5)."""
+        bc_a = 1.0 - self.decay ** max(self.a_count, 1)
+        bc_g = 1.0 - self.decay ** max(self.g_count, 1)
+        sqrt_d = math.sqrt(self.damping)
+        pa_cache = {}
+        pending_pa = {}
+        pending_pg = {}
+        eval_list = []
+
+        def inv_unit(mat_tilde):
+            if self.s == 1.0:
+                with mx.stream(mx.cpu):
+                    return mx.linalg.cholesky_inv(mx.linalg.cholesky(mat_tilde))
+            return _ns_inv_sqrt(mat_tilde, iters=12)
+
+        for k in self.keys:
+            st = self.state[k]
+            if st["A"] is None or (st["G"] is None and not self.input_only):
+                continue
+            a_raw = st["A"] if isinstance(st["A"], mx.array) else mx.array(st["A"])
+            a_hat = 0.5 * (a_raw + a_raw.T) / bc_a
+            da_dim = a_hat.shape[0]
+            a_norm = mx.maximum(mx.trace(a_hat) / da_dim, 1e-12)
+
+            if self.input_only:
+                g_hat = None
+                dg_dim = self.out_dims[k]
+                g_norm = mx.array(1.0, dtype=a_hat.dtype)
+            else:
+                g_raw = st["G"] if isinstance(st["G"], mx.array) else mx.array(st["G"])
+                g_hat = 0.5 * (g_raw + g_raw.T) / bc_g
+                dg_dim = g_hat.shape[0]
+                g_norm = mx.maximum(mx.trace(g_hat) / dg_dim, 1e-12)
+
+            if self.damping_mode == "relative":
+                d_a = self.damping * a_norm
+                d_g = self.damping * g_norm
+                cache_key = (id(st["A"]), self.s)
+            else:
+                pi = mx.clip(mx.sqrt(a_norm / g_norm), 1e-3, 1e3)
+                d_a = sqrt_d * pi
+                d_g = sqrt_d / pi
+                cache_key = None
+
+            if cache_key is not None and cache_key in pa_cache:
+                pa = pa_cache[cache_key]
+            else:
+                ma = a_hat + d_a * mx.eye(da_dim, dtype=a_hat.dtype)
+                mu_a = mx.maximum(mx.trace(ma) / da_dim, 1e-12)
+                pa = inv_unit(ma / mu_a)
+                if cache_key is not None:
+                    pa_cache[cache_key] = pa
+                eval_list.append(pa)
+            pending_pa[k] = pa
+
+            if self.input_only:
+                pending_pg[k] = None
+            else:
+                mg = g_hat + d_g * mx.eye(dg_dim, dtype=g_hat.dtype)
+                mu_g = mx.maximum(mx.trace(mg) / dg_dim, 1e-12)
+                pg = inv_unit(mg / mu_g)
+                pending_pg[k] = pg
+                eval_list.append(pg)
+
+        if eval_list:
+            mx.eval(*eval_list)
+            if not all(bool(mx.all(mx.isfinite(arr))) for arr in eval_list):
+                self._refresh_eigh()
+                return
+
+        for k in pending_pa:
+            self.state[k]["P_a"] = pending_pa[k]
+            self.state[k]["P_g"] = pending_pg[k]
+            self.state[k]["s"] = self.s
+
     def refresh_eigensystems(self):
+        if self._use_fast_refresh():
+            self._refresh_fast()
+            return
+        self._refresh_eigh()
+
+    def _refresh_eigh(self):
         bc_a = 1.0 - self.decay ** max(self.a_count, 1)
         bc_g = 1.0 - self.decay ** max(self.g_count, 1)
         sqrt_d = math.sqrt(self.damping)
@@ -313,14 +452,10 @@ class KFACZetaMLX:
 
         out_map = dict(adam_dirs)
         svals = []
-        for k in self.keys:
+        for k, wkey, bkey in self._param_keys:
             st = self.state[k]
             if st["P_a"] is None:
                 continue
-            wp = param_path(k) + ("weight",)
-            bp = param_path(k) + ("bias",)
-            wkey = flat_path(wp)
-            bkey = flat_path(bp)
             if wkey not in gmap or bkey not in gmap:
                 continue
             m_w = self.adam_m[wkey] / bc1
@@ -345,8 +480,10 @@ class KFACZetaMLX:
         return mlx.utils.tree_unflatten([(path, out_map[path]) for path, _ in flat])
 
     # ---- capture orchestration ----------------------------------------------
-    def process_step(self, cap, step):
-        """Call each training step AFTER mx.eval of the training pass."""
-        if step % self.cov_freq == 0 or step == 1:
-            self.update_A(cap)
-            self.update_G(cap)
+    def process_step(self, cap, step, lazy=False):
+        """Call each training step; ``lazy=True`` defers GPU eval for fusion."""
+        if self.should_update_cov(step):
+            cov_a = self.update_A(cap, lazy=lazy)
+            cov_g = self.update_G(cap, lazy=lazy)
+            return cov_a + cov_g
+        return []

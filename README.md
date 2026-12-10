@@ -55,19 +55,22 @@ transformers, with two nuanced positive findings:
   exact per-example head Fisher, in-loop gates, `schur_pruning.py`
 - `src/zgng/mlx_fsz/` — **MLX (Apple Silicon) port**: transformer + trainer,
   `kfac.py` (custom-VJP cotangent capture replacing autograd hooks), `fisher.py`
-  (per-example head Fisher via `mx.vmap(mx.grad)`), `bench.py`
+  (per-example head Fisher via `mx.vmap(mx.grad)`), `bench.py`, plus
+  `diffusion.py`/`diffusion_bench.py` (tiny MNIST diffusion-transformer
+  optimizer probe), and `dllm.py`/`dllm_bench.py` (byte-level masked-diffusion
+  language-model optimizer probe)
 - `docs/math.md` — formal formulation and falsification criteria
 - `docs/research_report.md` — optimizer-phase empirical report
 - `docs/fsz_transformer_report.md` — transformer-phase report incl. MLX
   results, K-FAC ablations, 250M-scale Apple Silicon measurements
-- `tests/` — 67 tests
+- `tests/` — 94 tests
 
 ## Setup and verify
 
 ```bash
 python3.12 -m venv .venv
 .venv/bin/pip install -e '.[dev,mlx]'   # mlx extra is Apple-Silicon-only
-.venv/bin/python -m pytest -q          # 67 passing
+.venv/bin/python -m pytest -q          # 94 passing
 ```
 
 MLX benchmarks (Apple Silicon; downloads WikiText-2 on first run):
@@ -77,6 +80,28 @@ MLX benchmarks (Apple Silicon; downloads WikiText-2 on first run):
 .venv/bin/python scripts/kfac_ablation.py --job byte --seeds 2
 .venv/bin/python scripts/kfac_ablation.py --job word --seeds 2
 ```
+
+Tiny MNIST diffusion-transformer optimizer probe:
+
+```bash
+.venv/bin/python -m zgng.mlx_fsz.diffusion_bench \
+  --steps 500 --seeds 2 --optimizers adamw,input_white_s100,kfac_s050,kfac_s100,kfac_adaptive
+```
+
+Byte-level RoPE masked-diffusion LM (dLLM) optimizer probe:
+
+```bash
+.venv/bin/python -m zgng.mlx_fsz.dllm_bench \
+  --steps 1000 --seeds 3 --eval_split valid --optimizers kfac_s050 --lr 4e-3
+```
+
+In the 0.89M-param RoPE dLLM probe, fusing GPU covariance updates into a single
+`mx.eval` and replacing `eigh` with Cholesky (`s=1.0`) / coupled Newton-Schulz
+(`s=0.5`) cuts K-FAC overhead from `2.00×` to `1.34–1.40×` AdamW. Fast K-FAC
+wins **both** matched-step (`2.086` vs `2.244` valid CE at 1000 steps) **and**
+wall-clock across all 3 seeds (`2.086` in `36.7 s` vs `2.153` in `39.9 s` for
+1400-step tuned AdamW, and `2.231` for time-matched input whitening). See
+`docs/fsz_transformer_report.md` for full controls and caveats.
 
 Original PyTorch smoke benchmark:
 
@@ -128,7 +153,7 @@ Setup/verify locally (CPU) with:
 
 ```bash
 .venv/bin/pip install -e '.[dev,jax]'
-.venv/bin/python -m pytest -q   # 74 passing
+.venv/bin/python -m pytest -q   # 82 passing
 ```
 
 Quick TinyStories Tier-0 run on any machine:

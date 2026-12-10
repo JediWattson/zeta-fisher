@@ -51,11 +51,12 @@ def _linear(linear, x, key, cap, inj):
 
 
 class FSZAttention(nn.Module):
-    def __init__(self, d_model, n_heads):
+    def __init__(self, d_model, n_heads, use_rope=False):
         super().__init__()
         assert d_model % n_heads == 0
         self.n_heads = n_heads
         self.d_head = d_model // n_heads
+        self.use_rope = bool(use_rope)
         self.q_proj = nn.Linear(d_model, d_model)
         self.k_proj = nn.Linear(d_model, d_model)
         self.v_proj = nn.Linear(d_model, d_model)
@@ -70,6 +71,9 @@ class FSZAttention(nn.Module):
         q = q.reshape(B, T, H, dh).transpose(0, 2, 1, 3)
         k = k.reshape(B, T, H, dh).transpose(0, 2, 1, 3)
         v = v.reshape(B, T, H, dh).transpose(0, 2, 1, 3)
+        if self.use_rope:
+            q = mx.fast.rope(q, dh, traditional=False, base=10000.0, scale=1.0, offset=0)
+            k = mx.fast.rope(k, dh, traditional=False, base=10000.0, scale=1.0, offset=0)
         scores = (q @ k.transpose(0, 1, 3, 2)) / (dh ** 0.5)
         scores = scores + mask
         attn = softmax(scores)
@@ -93,10 +97,10 @@ class MLP(nn.Module):
 
 
 class Block(nn.Module):
-    def __init__(self, d_model, n_heads, d_ff, gate_mode=None):
+    def __init__(self, d_model, n_heads, d_ff, gate_mode=None, use_rope=False):
         super().__init__()
         self.ln1 = nn.LayerNorm(d_model)
-        self.attn = FSZAttention(d_model, n_heads)
+        self.attn = FSZAttention(d_model, n_heads, use_rope=use_rope)
         self.ln2 = nn.LayerNorm(d_model)
         self.mlp = MLP(d_model, d_ff)
         self.gate_mode = gate_mode
